@@ -1,8 +1,11 @@
 """固定 HTTPS 地址的飞书自定义机器人 webhook adapter。"""
 
 import logging
+import re
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -12,6 +15,35 @@ from whysignal.notifications.models import NotificationReceipt, SignalNotificati
 from whysignal.notifications.ports import NotificationDeliveryError
 
 logger = logging.getLogger(__name__)
+
+
+class _HttpxUrlRedactionFilter(logging.Filter):
+    """在 httpx 生成日志文本前抹除 URL 路径、查询和用户信息。"""
+
+    _URL_PATTERN = re.compile(r"https?://[^\s\"]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """只改变日志副本语义，不影响真实 HTTP 请求地址。"""
+        message = record.getMessage()
+        record.msg = self._URL_PATTERN.sub(_redacted_url, message)
+        record.args = ()
+        return True
+
+
+def _redacted_url(match: re.Match[str]) -> str:
+    """仅保留协议和主机，任何 secret path 都不会进入日志。"""
+    parsed = urlsplit(match.group(0))
+    host = parsed.hostname or "redacted-host"
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    return f"{parsed.scheme}://{host}/<redacted>"
+
+
+def _install_httpx_url_redaction() -> None:
+    """为共享 httpx logger 安装一次通用 URL 脱敏保护。"""
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(item, _HttpxUrlRedactionFilter) for item in httpx_logger.filters):
+        httpx_logger.addFilter(_HttpxUrlRedactionFilter())
 
 
 class FeishuWebhookClient:
@@ -28,6 +60,7 @@ class FeishuWebhookClient:
         validate_feishu_webhook_url(webhook_url)
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds 必须大于 0")
+        _install_httpx_url_redaction()
         self._webhook_url = webhook_url
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
@@ -53,13 +86,15 @@ class FeishuWebhookClient:
             logger.warning("飞书通知超时 attempt_id=%s", attempt_id)
             raise NotificationDeliveryError(
                 "FEISHU_TIMEOUT",
-                retryable=True,
+                retryable=False,
+                delivery_uncertain=True,
             ) from error
         except httpx.RequestError as error:
             logger.warning("飞书通知网络失败 attempt_id=%s", attempt_id)
             raise NotificationDeliveryError(
                 "FEISHU_NETWORK_ERROR",
-                retryable=True,
+                retryable=False,
+                delivery_uncertain=True,
             ) from error
 
         logger.info(
@@ -72,6 +107,9 @@ class FeishuWebhookClient:
                 f"FEISHU_HTTP_{response.status_code}",
                 retryable=response.status_code >= 500 or response.status_code == 429,
                 http_status=response.status_code,
+                retry_after_seconds=_parse_retry_after(
+                    response.headers.get("Retry-After")
+                ),
             )
         try:
             payload = response.json()
@@ -106,8 +144,18 @@ def _interactive_payload(card: SignalNotificationCard) -> dict[str, JsonValue]:
     )
     lines = [
         f"**数据时间（UTC）** {card.data_as_of.isoformat()}",
-        f"**数据新鲜度** {card.data_age_seconds:.1f} 秒",
+        (
+            f"**数据新鲜度** {card.data_age_seconds:.1f} 秒 / "
+            f"阈值 {card.data_freshness_threshold_seconds:.1f} 秒"
+        ),
+        (
+            "**最旧组件时间（UTC）** "
+            f"{card.oldest_component_observed_at.isoformat()}"
+        ),
+        f"**规则验证状态** {card.validation_status}",
     ]
+    if card.validation_warning is not None:
+        lines.append(f"**警告** {card.validation_warning}")
     for title, claims in sections:
         lines.append(f"**{title}**")
         lines.extend(f"- {claim.claim}" for claim in claims)
@@ -160,3 +208,19 @@ def _provider_message_id(
         return cast(str, data["message_id"])
     log_id = response.headers.get("X-Tt-Logid")
     return log_id or f"feishu-webhook:{attempt_id}"
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """只接受标准整数秒或 HTTP-date，格式异常时安全回退到本地退避。"""
+    if value is None:
+        return None
+    normalized = value.strip()
+    if normalized.isascii() and normalized.isdigit() and len(normalized) <= 10:
+        return float(int(normalized))
+    try:
+        retry_at = parsedate_to_datetime(normalized)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        return None
+    return max(0.0, (retry_at.astimezone(UTC) - datetime.now(UTC)).total_seconds())

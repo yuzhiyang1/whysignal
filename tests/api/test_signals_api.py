@@ -1,6 +1,9 @@
+import json
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 
 import httpx
 import pytest
@@ -9,15 +12,20 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import whysignal.main as main_module
 from whysignal.api.dependencies import AppDependencies
+from whysignal.config import Settings
 from whysignal.evidence.models import (
+    EvidenceDecision,
     EvidenceKind,
     EvidenceLineage,
+    EvidenceObservation,
     EvidenceRef,
     EvidenceRelation,
     EvidenceRelationType,
     IntegrityResult,
 )
+from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.main import create_app
 from whysignal.persistence.models import SignalRecord
 
@@ -67,19 +75,33 @@ async def test_signal_detail_exposes_complete_reasoning_contract(
             score=1.0,
             snapshot={
                 "as_of": as_of.isoformat(),
+                "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+                "rule_config": {
+                    "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+                    "max_staleness_seconds": 15,
+                },
                 "feature": {
                     "latest_observed_at": observed_at.isoformat(),
                     "latest_snapshot_oldest_component_at": observed_at.isoformat(),
                 },
                 "investigation_result": {
                     "confirmed_facts": [
-                        {"claim": "OI 在窗口内上升。", "evidence_refs": ["ref:oi"]}
+                        {
+                            "claim": "OI 在窗口内上升。",
+                            "evidence_refs": [f"whysignal:observation:{'1' * 64}"],
+                        }
                     ],
                     "supporting_evidence": [
-                        {"claim": "资金费率连续为负。", "evidence_refs": ["ref:funding"]}
+                        {
+                            "claim": "资金费率连续为负。",
+                            "evidence_refs": [f"whysignal:observation:{'2' * 64}"],
+                        }
                     ],
                     "counter_evidence": [
-                        {"claim": "价格尚未明显变化。", "evidence_refs": ["ref:price"]}
+                        {
+                            "claim": "价格尚未明显变化。",
+                            "evidence_refs": [f"whysignal:observation:{'3' * 64}"],
+                        }
                     ],
                     "unknowns": ["外部事件影响未知"],
                     "explanation": "当前只形成值得观察的候选。",
@@ -102,7 +124,9 @@ async def test_signal_detail_exposes_complete_reasoning_contract(
     assert response.status_code == 200
     payload = response.json()
     assert payload["confirmed_facts"][0]["claim"] == "OI 在窗口内上升。"
-    assert payload["supporting_evidence"][0]["evidence_refs"] == ["ref:funding"]
+    assert payload["supporting_evidence"][0]["evidence_refs"] == [
+        f"whysignal:observation:{'2' * 64}"
+    ]
     assert payload["counter_evidence"][0]["claim"] == "价格尚未明显变化。"
     assert payload["unknowns"] == ["外部事件影响未知"]
     assert payload["confidence"] == 0.75
@@ -110,11 +134,77 @@ async def test_signal_detail_exposes_complete_reasoning_contract(
     assert payload["data_freshness"] == {
         "as_of": as_of.isoformat().replace("+00:00", "Z"),
         "latest_observed_at": observed_at.isoformat().replace("+00:00", "Z"),
+        "oldest_component_observed_at": observed_at.isoformat().replace("+00:00", "Z"),
         "age_seconds": 12.0,
         "is_stale": False,
+        "threshold_seconds": 15.0,
     }
+    assert payload["pending"] is False
+    assert payload["validation_status"] == "UNVALIDATED_DEMO_DEFAULT"
+    assert payload["validation_warning"] == "演示阈值，未经历史验证"
     assert "不构成投资建议" in payload["disclaimer"]
     assert payload["evidence_url"] == f"/api/signals/{signal_id}/evidence"
+
+
+@pytest.mark.asyncio
+async def test_investigating_is_explicitly_pending_and_corrupt_terminal_fails_closed(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """调查中不是空终态；终态缺少严格 InvestigationResult 时返回稳定 409。"""
+    as_of = datetime(2026, 8, 24, 8, 45, tzinfo=UTC)
+    base_snapshot = {
+        "as_of": as_of.isoformat(),
+        "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+        "rule_config": {
+            "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+            "max_staleness_seconds": 20,
+        },
+        "feature": {
+            "latest_observed_at": (as_of - timedelta(seconds=5)).isoformat(),
+            "latest_snapshot_oldest_component_at": (
+                as_of - timedelta(seconds=8)
+            ).isoformat(),
+        },
+    }
+    async with session_factory() as session:
+        investigating = SignalRecord(
+            idempotency_key="1" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=30),
+            window_end=as_of,
+            status="INVESTIGATING",
+            summary="调查中的候选",
+            score=0.8,
+            snapshot=base_snapshot,
+        )
+        corrupt = SignalRecord(
+            idempotency_key="2" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=25),
+            window_end=as_of + timedelta(minutes=5),
+            status="NOTIFIED",
+            summary="损坏的终态",
+            score=0.9,
+            snapshot={**base_snapshot, "investigation_result": {}},
+        )
+        session.add_all((investigating, corrupt))
+        await session.commit()
+
+    app = create_app(dependencies=AppDependencies(session_factory=session_factory))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        pending = await client.get(f"/api/signals/{investigating.id}")
+        invalid = await client.get(f"/api/signals/{corrupt.id}")
+
+    assert pending.status_code == 200
+    assert pending.json()["pending"] is True
+    assert pending.json()["explanation"] == "调查处理中"
+    assert pending.json()["confidence"] is None
+    assert invalid.status_code == 409
+    assert invalid.json()["detail"]["code"] == "SIGNAL_SNAPSHOT_INVALID"
 
 
 @pytest.mark.asyncio
@@ -134,7 +224,7 @@ async def test_signal_list_filters_status_and_paginates_with_opaque_cursor(
                 status=status,
                 summary=f"signal-{index}",
                 score=0.75,
-                snapshot={},
+                snapshot={"validation_status": "UNVALIDATED_DEMO_DEFAULT"},
                 created_at=as_of + timedelta(seconds=index),
             )
             for index, (character, status) in enumerate(
@@ -157,6 +247,16 @@ async def test_signal_list_filters_status_and_paginates_with_opaque_cursor(
                 "cursor": first.json()["next_cursor"],
             },
         )
+        cursor = first.json()["next_cursor"]
+        assert cursor is not None
+        tampered = await client.get(
+            "/api/signals",
+            params={"status": "NOTIFIED", "cursor": cursor[:-1] + "A"},
+        )
+        cross_status = await client.get(
+            "/api/signals",
+            params={"status": "SUPPRESSED", "cursor": cursor},
+        )
 
     assert first.status_code == 200
     assert [item["summary"] for item in first.json()["items"]] == ["signal-2"]
@@ -164,6 +264,10 @@ async def test_signal_list_filters_status_and_paginates_with_opaque_cursor(
     assert second.status_code == 200
     assert [item["summary"] for item in second.json()["items"]] == ["signal-0"]
     assert second.json()["next_cursor"] is None
+    assert tampered.status_code == 422
+    assert tampered.json()["detail"]["code"] == "INVALID_CURSOR"
+    assert cross_status.status_code == 422
+    assert cross_status.json()["detail"]["code"] == "INVALID_CURSOR"
 
 
 @pytest.mark.asyncio
@@ -255,6 +359,160 @@ class StaticEvidenceReader:
         """返回不包含内部失败文本的完整性摘要。"""
         assert ref == self._lineage.root_ref
         return IntegrityResult(ref=ref, valid=True, checked_entries=2)
+
+
+@pytest.mark.asyncio
+async def test_evidence_integrity_failure_is_closed_without_lineage_leak(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """根证据被篡改时返回稳定错误，并且不得继续读取或返回 lineage。"""
+    as_of = datetime(2026, 8, 24, 10, 15, tzinfo=UTC)
+    decision_ref = EvidenceRef(
+        entity_id=f"whysignal:agentdecision:{'8' * 64}",
+        kind=EvidenceKind.AGENT_DECISION,
+        occurred_at=as_of,
+        content_hash="9" * 64,
+    )
+    evidence = TamperedEvidenceReader(decision_ref)
+    async with session_factory() as session:
+        signal = SignalRecord(
+            idempotency_key="8" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=30),
+            window_end=as_of,
+            status="NOTIFIED",
+            summary="被篡改依据的信号",
+            score=1.0,
+            snapshot={
+                "decision_ref": {
+                    "entity_id": decision_ref.entity_id,
+                    "kind": decision_ref.kind.value,
+                    "occurred_at": decision_ref.occurred_at.isoformat(),
+                    "content_hash": decision_ref.content_hash,
+                }
+            },
+        )
+        session.add(signal)
+        await session.commit()
+        signal_id = signal.id
+
+    app = create_app(
+        dependencies=AppDependencies(
+            session_factory=session_factory,
+            evidence_port=evidence,  # type: ignore[arg-type] - 只替换同步存储边界
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/api/signals/{signal_id}/evidence")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EVIDENCE_INTEGRITY_FAILED"
+    assert evidence.lineage_calls == 0
+    assert decision_ref.entity_id not in response.text
+
+
+class TamperedEvidenceReader:
+    """模拟完整性失败，并记录是否错误读取了 lineage。"""
+
+    def __init__(self, root_ref: EvidenceRef) -> None:
+        self._root_ref = root_ref
+        self.lineage_calls = 0
+
+    def verify_integrity(self, ref: EvidenceRef) -> IntegrityResult:
+        """返回 fail-closed 的篡改结果。"""
+        assert ref == self._root_ref
+        return IntegrityResult(ref=ref, valid=False, checked_entries=1)
+
+    def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:
+        """此方法不应被完整性失败路径调用。"""
+        del ref
+        self.lineage_calls += 1
+        raise AssertionError("完整性失败后不得读取 lineage")
+
+
+@pytest.mark.asyncio
+async def test_semantica_tamper_is_rejected_by_evidence_api(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """真实 Semantica 决策状态被篡改后，HTTP API 必须 fail closed。"""
+    as_of = datetime(2026, 8, 24, 10, 20, tzinfo=UTC)
+    provenance_path = tmp_path / "provenance.db"
+    state_path = tmp_path / "agent_state"
+    adapter = SemanticaAdapter(provenance_path, state_path)
+    observation_ref = adapter.record_observation(
+        EvidenceObservation(
+            external_id="okx:price:tamper-api",
+            observed_at=as_of - timedelta(seconds=5),
+            source="okx-public-api",
+            content_hash=sha256(b"price:64000").hexdigest(),
+            metadata={"kind": "PRICE", "value": "64000"},
+        )
+    )
+    decision_ref = adapter.record_decision(
+        EvidenceDecision(
+            external_id="decision:tamper-api",
+            decided_at=as_of,
+            outcome="INCONCLUSIVE",
+            reasoning="仍需继续观察。",
+            confidence=0.6,
+            content_hash=sha256(b"decision:tamper-api").hexdigest(),
+            metadata={"rule_version": "short_crowding.v1"},
+        ),
+        [observation_ref],
+    )
+    adapter.flush()
+    generation = (state_path / "CURRENT").read_text(encoding="utf-8").strip()
+    graph_path = state_path / generation / "context_graph.json"
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    decision_node = next(
+        node for node in graph["nodes"] if node["id"] == decision_ref.entity_id
+    )
+    decision_node["properties"]["reasoning"] = "tampered-secret-lineage"
+    graph_path.write_text(json.dumps(graph, ensure_ascii=False), encoding="utf-8")
+    tampered_adapter = SemanticaAdapter(provenance_path, state_path)
+
+    async with session_factory() as session:
+        signal = SignalRecord(
+            idempotency_key="9" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=30),
+            window_end=as_of,
+            status="INCONCLUSIVE",
+            summary="Semantica 篡改验证",
+            score=1.0,
+            snapshot={
+                "decision_ref": {
+                    "entity_id": decision_ref.entity_id,
+                    "kind": decision_ref.kind.value,
+                    "occurred_at": decision_ref.occurred_at.isoformat(),
+                    "content_hash": decision_ref.content_hash,
+                }
+            },
+        )
+        session.add(signal)
+        await session.commit()
+        signal_id = signal.id
+
+    app = create_app(
+        dependencies=AppDependencies(
+            session_factory=session_factory,
+            evidence_port=tampered_adapter,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/api/signals/{signal_id}/evidence")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EVIDENCE_INTEGRITY_FAILED"
+    assert "tampered-secret-lineage" not in response.text
+    assert decision_ref.entity_id not in response.text
 
 
 @pytest.mark.asyncio
@@ -360,3 +618,145 @@ class RecordingScheduler:
     async def shutdown(self) -> None:
         """记录应用已等待调度器关闭。"""
         self.stopped = True
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_closes_dependencies_when_scheduler_start_fails(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """scheduler.start 也必须位于保护范围，部分启动失败仍关闭所有已建资源。"""
+    scheduler = StartFailingScheduler()
+    closed = False
+
+    async def close() -> None:
+        """记录依赖资源已关闭。"""
+        nonlocal closed
+        closed = True
+
+    app = create_app(
+        dependencies=AppDependencies(
+            session_factory=session_factory,
+            scheduler=scheduler,
+            close=close,
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="scheduler start failed"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert scheduler.shutdown_called is True
+    assert closed is True
+
+
+class StartFailingScheduler:
+    """启动中失败但仍支持幂等 shutdown 的调度器替身。"""
+
+    def __init__(self) -> None:
+        self.shutdown_called = False
+
+    def start(self) -> None:
+        """模拟 APScheduler 启动失败。"""
+        raise RuntimeError("scheduler start failed")
+
+    async def shutdown(self) -> None:
+        """记录启动失败后的补偿关闭。"""
+        self.shutdown_called = True
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_closes_dependencies_when_scheduler_shutdown_fails(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """scheduler shutdown 抛错也不能阻止后续 HTTP/DB 资源关闭。"""
+    scheduler = ShutdownFailingScheduler()
+    closed = False
+
+    async def close() -> None:
+        """记录 scheduler 之后的资源关闭。"""
+        nonlocal closed
+        closed = True
+
+    app = create_app(
+        dependencies=AppDependencies(
+            session_factory=session_factory,
+            scheduler=scheduler,
+            close=close,
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="scheduler shutdown failed"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert closed is True
+
+
+class ShutdownFailingScheduler:
+    """正常启动但关闭失败的调度器替身。"""
+
+    def start(self) -> None:
+        """模拟成功启动。"""
+
+    async def shutdown(self) -> None:
+        """模拟关闭异常。"""
+        raise RuntimeError("scheduler shutdown failed")
+
+
+@pytest.mark.asyncio
+async def test_partial_runtime_construction_closes_every_created_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后续构造失败且某个 close 也抛错时，其他 HTTP 与 DB 资源仍全部关闭。"""
+    closed: list[str] = []
+
+    class FakeEngine:
+        """记录连接池关闭。"""
+
+        async def dispose(self) -> None:
+            """模拟数据库资源关闭。"""
+            closed.append("engine")
+
+    class FakeOkx:
+        """记录 OKX HTTP 客户端关闭。"""
+
+        async def aclose(self) -> None:
+            """模拟 OKX 资源关闭。"""
+            closed.append("okx")
+
+    class FakeFeishu:
+        """模拟关闭异常的飞书客户端。"""
+
+        def __init__(self, webhook_url: str) -> None:
+            assert "fixed-token" in webhook_url
+
+        async def aclose(self) -> None:
+            """先记录再抛错，验证 ExitStack 仍继续 unwinding。"""
+            closed.append("feishu")
+            raise RuntimeError("feishu close failed")
+
+    monkeypatch.setattr(
+        main_module,
+        "create_session_factory",
+        lambda database_url: (FakeEngine(), object()),
+    )
+    monkeypatch.setattr(main_module, "SemanticaAdapter", lambda *args: object())
+    monkeypatch.setattr(main_module, "OkxPublicMarketClient", FakeOkx)
+    monkeypatch.setattr(main_module, "FeishuWebhookClient", FakeFeishu)
+    monkeypatch.setattr(
+        main_module,
+        "ObservationScheduler",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("scheduler build failed")),
+    )
+
+    with pytest.raises(RuntimeError, match="feishu close failed"):
+        await main_module._build_runtime_dependencies(
+            Settings(
+                database_url="postgresql+asyncpg://unused/whysignal",
+                feishu_webhook_url=(
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/fixed-token"
+                ),
+            )
+        )
+
+    assert closed == ["feishu", "okx", "engine"]

@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 
@@ -42,19 +42,18 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         """启动时创建外部资源，关闭时等待 job、flush 证据并释放连接。"""
-        runtime = dependencies or await _build_runtime_dependencies(effective_settings)
-        application.state.dependencies = runtime
-        if runtime.scheduler is not None:
-            runtime.scheduler.start()
-        try:
+        async with AsyncExitStack() as stack:
+            runtime = dependencies or await _build_runtime_dependencies(
+                effective_settings
+            )
+            application.state.dependencies = runtime
+            if runtime.close is not None:
+                stack.push_async_callback(runtime.close)
+            if runtime.scheduler is not None:
+                # 先注册补偿，再启动；start 部分失败也会执行 shutdown 与资源关闭。
+                stack.push_async_callback(runtime.scheduler.shutdown)
+                runtime.scheduler.start()
             yield
-        finally:
-            try:
-                if runtime.scheduler is not None:
-                    await runtime.scheduler.shutdown()
-            finally:
-                if runtime.close is not None:
-                    await runtime.close()
 
     app = FastAPI(title="WhySignal", version="0.1.0", lifespan=lifespan)
     app.state.settings = effective_settings
@@ -91,6 +90,9 @@ def create_app(
 async def _build_runtime_dependencies(settings: Settings) -> AppDependencies:
     """仅在 lifespan 启动阶段组装生产依赖，不在模块 import 时连接外部系统。"""
     engine, session_factory = create_session_factory(settings.database_url)
+    resources = AsyncExitStack()
+    await resources.__aenter__()
+    resources.push_async_callback(engine.dispose)
     semantica_root = Path(settings.semantica_path)
     try:
         evidence = await asyncio.to_thread(
@@ -99,11 +101,14 @@ async def _build_runtime_dependencies(settings: Settings) -> AppDependencies:
             semantica_root / "agent_state",
         )
         okx = OkxPublicMarketClient()
+        resources.push_async_callback(okx.aclose)
         feishu = (
             FeishuWebhookClient(settings.feishu_webhook_url)
             if settings.feishu_webhook_url
             else None
         )
+        if feishu is not None:
+            resources.push_async_callback(feishu.aclose)
         writer = TransactionalMarketObservationWriter(session_factory)
         investigation = SignalInvestigationService(
             session_factory,
@@ -129,22 +134,15 @@ async def _build_runtime_dependencies(settings: Settings) -> AppDependencies:
             notification_service=notification,
         )
         scheduler = ObservationScheduler(job, evidence)
-    except Exception:
-        await engine.dispose()
+    except BaseException:
+        await resources.aclose()
         raise
-
-    async def close_resources() -> None:
-        """在 scheduler 已等待完成后关闭 HTTP 连接和数据库连接池。"""
-        await okx.aclose()
-        if feishu is not None:
-            await feishu.aclose()
-        await engine.dispose()
 
     return AppDependencies(
         session_factory=session_factory,
         evidence_port=evidence,
         scheduler=scheduler,
-        close=close_resources,
+        close=resources.aclose,
     )
 
 

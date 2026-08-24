@@ -18,6 +18,74 @@ from whysignal.persistence.market_observation_keys import build_market_observati
 from whysignal.persistence.models import MarketObservationRecord
 from whysignal.persistence.repositories import MarketObservationRepository
 
+
+@pytest.mark.asyncio
+async def test_upgrade_from_0006_quarantines_pending_and_adds_retry_queue() -> None:
+    """0007 将遗留 PENDING 保守转 UNKNOWN，并安装有限重试所需列与索引。"""
+    database_url = _test_database_url()
+    await _reset_database(database_url)
+    _run_alembic(database_url, "upgrade", "20260824_0006")
+    signal_id = uuid4()
+    attempt_id = uuid4()
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO signals "
+                    "(id, idempotency_key, instrument, rule_version, window_start, "
+                    "window_end, status, summary, score, snapshot) VALUES "
+                    "(:id, :key, 'BTC-USDT-SWAP', 'v1', :started, :ended, "
+                    "'NOTIFIED', 'legacy pending', 0.5, CAST('{}' AS jsonb))"
+                ),
+                {
+                    "id": signal_id,
+                    "key": "7" * 64,
+                    "started": datetime(2026, 8, 24, tzinfo=UTC),
+                    "ended": datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO notification_attempts "
+                    "(id, signal_id, channel, status, idempotency_key, response_snapshot) "
+                    "VALUES (:id, :signal_id, 'FEISHU', 'PENDING', :key, CAST('{}' AS jsonb))"
+                ),
+                {"id": attempt_id, "signal_id": signal_id, "key": "legacy-pending"},
+            )
+    finally:
+        await engine.dispose()
+
+    _run_alembic(database_url, "upgrade", "head")
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            row = (
+                await connection.execute(
+                    text(
+                        "SELECT status, attempt_count, next_attempt_at "
+                        "FROM notification_attempts WHERE id = :id"
+                    ),
+                    {"id": attempt_id},
+                )
+            ).one()
+            indexes = set(
+                await connection.scalars(
+                    text(
+                        "SELECT indexname FROM pg_indexes "
+                        "WHERE tablename = 'notification_attempts'"
+                    )
+                )
+            )
+    finally:
+        await engine.dispose()
+
+    assert row.status == "UNKNOWN"
+    assert row.attempt_count == 1
+    assert row.next_attempt_at is None
+    assert "ix_notification_due_failed" in indexes
+    assert "uq_notification_delivery_barrier" in indexes
+
 REPOSITORY_ROOT = Path(__file__).parents[2]
 
 
@@ -109,7 +177,7 @@ async def test_upgrade_from_0005_adds_fencing_and_durable_context_phase() -> Non
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0006"
+    assert revision == "20260824_0007"
     assert columns["lease_epoch"] == ("bigint", "NO", "0")
     assert columns["context_snapshot"][:2] == ("jsonb", "YES")
     assert columns["model_request_snapshot"][:2] == ("jsonb", "YES")
@@ -149,7 +217,7 @@ async def test_upgrade_from_0004_adds_recoverable_investigation_attempt_outbox()
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0006"
+    assert revision == "20260824_0007"
     assert columns["signal_id"] == ("uuid", "NO")
     assert columns["phase"] == ("character varying", "NO")
     assert columns["request_snapshot"] == ("jsonb", "NO")
@@ -269,8 +337,8 @@ async def test_upgrade_from_published_0002_normalizes_endpoint_and_preserves_gap
     ).key
     assert duplicate.id == gap_id
     assert row_count == 1
-    assert revision == "20260824_0006"
-    assert "20260824_0006 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0007"
+    assert "20260824_0007 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -354,8 +422,8 @@ async def test_upgrade_head_from_0001_adds_market_observation_key_and_numeric() 
         "idempotency_key": "character varying",
         "numeric_value": "numeric",
     }
-    assert revision == "20260824_0006"
-    assert "20260824_0006 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0007"
+    assert "20260824_0007 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -399,12 +467,12 @@ async def test_fresh_upgrade_head_installs_current_market_observation_structure(
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0006"
+    assert revision == "20260824_0007"
     assert numeric_type == "numeric"
     assert key_column == "NO"
     assert slot_column == "NO"
     assert slot_index == "ix_market_observations_instrument_collection_slot"
-    assert "20260824_0006 (head)" in _alembic_current(database_url)
+    assert "20260824_0007 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -514,7 +582,7 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
     assert same_gap.id == gap_id
     assert different_gap.id != gap_id
     assert new_observation.numeric_value == Decimal("100.000000000000000001")
-    assert "20260824_0006 (head)" in _alembic_current(database_url)
+    assert "20260824_0007 (head)" in _alembic_current(database_url)
 
 
 async def _insert_0001_history(

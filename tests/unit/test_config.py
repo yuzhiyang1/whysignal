@@ -27,3 +27,9 @@ def test_settings_rejects_non_https_or_non_feishu_webhook() -> None:
     """Webhook 只能由配置注入飞书官方 HTTPS 地址，阻止动态 SSRF 目标。"""
     with pytest.raises(ValidationError, match="飞书官方固定 HTTPS webhook URL"):
         Settings(feishu_webhook_url="http://127.0.0.1/internal")
+
+
+def test_settings_rejects_short_cursor_signing_secret() -> None:
+    """跨实例游标签名密钥必须具备最低强度，不能接受短口令。"""
+    with pytest.raises(ValidationError, match="cursor_secret 至少需要 32 字节"):
+        Settings(cursor_secret="too-short")

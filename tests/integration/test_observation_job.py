@@ -119,6 +119,100 @@ async def test_same_as_of_twice_creates_one_signal_and_one_successful_notificati
     assert webhook.calls == 1
 
 
+@pytest.mark.asyncio
+async def test_job_recovers_notified_delivery_before_new_collection(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """即使本轮采集失败，既有 NOTIFIED 无成功投递时也应先进入恢复队列。"""
+    as_of = datetime(2026, 8, 24, 12, 30, tzinfo=UTC)
+    async with session_factory() as session:
+        signal = SignalRecord(
+            idempotency_key="7" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=5),
+            window_end=as_of,
+            status="NOTIFIED",
+            summary="待恢复通知的站内信号",
+            score=1.0,
+            snapshot=_notified_snapshot(as_of),
+        )
+        session.add(signal)
+        await session.commit()
+    evidence = SemanticaAdapter(
+        tmp_path / "recovery-provenance.db",
+        tmp_path / "recovery-agent-state",
+    )
+    webhook = SuccessfulWebhook()
+    notification = NotificationService(
+        session_factory,
+        webhook,
+        web_base_url="https://whysignal.example",
+        clock=lambda: as_of,
+    )
+    job = ObservationJob(
+        session_factory=session_factory,
+        collector=MarketCollector(
+            AlwaysFailMarketDataPort(),
+            TransactionalMarketObservationWriter(session_factory),
+            clock=lambda: as_of,
+        ),
+        feature_engine=FeatureEngine(),
+        rule_config=_rule_config(),
+        investigation_service=SignalInvestigationService(
+            session_factory,
+            evidence,
+            FakeInvestigationProvider(),
+        ),
+        notification_service=notification,
+    )
+
+    result = await job.run(as_of)
+
+    async with session_factory() as session:
+        success_count = await session.scalar(
+            select(func.count())
+            .select_from(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.status == "SUCCEEDED")
+        )
+    assert result.status == "FAILED" and result.stage == "collect"
+    assert webhook.calls == 1
+    assert success_count == 1
+
+
+def _notified_snapshot(as_of: datetime) -> dict[str, object]:
+    """构造生产卡片可严格校验的 NOTIFIED 快照。"""
+    observed_at = as_of - timedelta(seconds=2)
+    return {
+        "as_of": as_of.isoformat(),
+        "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+        "rule_config": {
+            "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+            "max_staleness_seconds": 5,
+        },
+        "feature": {
+            "latest_observed_at": observed_at.isoformat(),
+            "latest_snapshot_oldest_component_at": observed_at.isoformat(),
+        },
+        "investigation_result": {
+            "confirmed_facts": [
+                {
+                    "claim": "OI 在窗口内上升。",
+                    "evidence_refs": [f"whysignal:observation:{'1' * 64}"],
+                }
+            ],
+            "supporting_evidence": [],
+            "counter_evidence": [],
+            "unknowns": ["外部事件影响未知"],
+            "explanation": "当前形成值得观察的候选。",
+            "confidence": 0.75,
+            "next_conditions": ["继续观察 OI"],
+            "decision": "NOTIFY",
+        },
+    }
+
+
 class StaticMarketDataPort:
     """为 job 提供确定性公开行情快照。"""
 
@@ -241,6 +335,52 @@ async def test_two_job_instances_use_database_advisory_lock(
     assert completed.status == "COMPLETED"
     assert blocking_port.calls == 1
     assert webhook.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_acquire_cancellation_releases_real_pg_session_lock(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """PG 已返回加锁成功但 task 被取消时，局部 session 必须 unlock 并关闭。"""
+    key = 0x575359474E41FF
+    wrapped = CancellationAfterAcquireSession(session_factory())
+    lock = PostgresAdvisoryLock(lambda: wrapped, key=key)  # type: ignore[arg-type]
+    acquiring = asyncio.create_task(lock.acquire())
+    await asyncio.wait_for(wrapped.acquired.wait(), timeout=2)
+    acquiring.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await acquiring
+
+    probe = PostgresAdvisoryLock(session_factory, key=key)
+    assert await asyncio.wait_for(probe.acquire(), timeout=2) is True
+    await probe.release()
+    assert wrapped.closed is True
+
+
+class CancellationAfterAcquireSession:
+    """真实获得 PG advisory lock 后制造可取消窗口的 AsyncSession 包装。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+        self.acquired = asyncio.Event()
+        self.closed = False
+        self._first_scalar = True
+
+    async def scalar(self, statement: object, params: object = None) -> object:
+        """首次 scalar 获锁后挂起；unlock scalar 直接委托真实连接。"""
+        if self._first_scalar:
+            self._first_scalar = False
+            result = await self._session.scalar(statement, params)  # type: ignore[arg-type]
+            self.acquired.set()
+            await asyncio.Event().wait()
+            return result
+        return await self._session.scalar(statement, params)  # type: ignore[arg-type]
+
+    async def close(self) -> None:
+        """记录并关闭真实 session。"""
+        self.closed = True
+        await self._session.close()
 
 
 class BlockingMarketDataPort:
@@ -440,6 +580,44 @@ async def test_scheduler_shutdown_waits_for_job_then_flushes_evidence() -> None:
     await asyncio.wait_for(stopping, timeout=2)
 
     assert evidence.flush_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduler_flushes_evidence_even_when_active_job_fails() -> None:
+    """在途 job 异常必须在 flush 后传播，不能跳过证据落盘。"""
+    job = FailingBlockingJob()
+    evidence = RecordingEvidenceFlusher()
+    scheduler = ObservationScheduler(
+        job,  # type: ignore[arg-type] - 测试公开 job 端口
+        evidence,  # type: ignore[arg-type] - 测试公开 flush 端口
+    )
+    active = asyncio.create_task(
+        scheduler.run_once(datetime(2026, 8, 24, 16, 10, tzinfo=UTC))
+    )
+    await job.started.wait()
+    stopping = asyncio.create_task(scheduler.shutdown())
+    job.release.set()
+
+    with pytest.raises(RuntimeError, match="active job failed"):
+        await stopping
+
+    assert active.done()
+    assert evidence.flush_calls == 1
+
+
+class FailingBlockingJob:
+    """等待 shutdown 开始后抛错的在途 job。"""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def run(self, as_of: datetime) -> object:
+        """暴露运行状态后模拟业务异常。"""
+        del as_of
+        self.started.set()
+        await self.release.wait()
+        raise RuntimeError("active job failed")
 
 
 class BlockingJobRunner:

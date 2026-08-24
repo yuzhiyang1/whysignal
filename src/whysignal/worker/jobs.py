@@ -96,15 +96,27 @@ class PostgresAdvisoryLock:
         if self._session is not None:
             raise RuntimeError("advisory lock 实例不可重复 acquire")
         session = self._session_factory()
-        acquired = bool(
-            await session.scalar(
-                text("SELECT pg_try_advisory_lock(:lock_key)"),
-                {"lock_key": self._key},
+        try:
+            acquired = bool(
+                await session.scalar(
+                    text("SELECT pg_try_advisory_lock(:lock_key)"),
+                    {"lock_key": self._key},
+                )
             )
-        )
-        if not acquired:
-            await session.close()
-            return False
+            if not acquired:
+                await session.close()
+                return False
+        except BaseException:
+            # scalar 可能已经在 PG 获锁、但 cancellation 发生在结果交回之前。
+            try:
+                await _finish_lock_cleanup(session, self._key, unlock=True)
+            except BaseException as cleanup_error:
+                logger.error(
+                    "advisory lock acquire 补偿清理失败 error_type=%s",
+                    type(cleanup_error).__name__,
+                )
+            raise
+        # 只有完整取得 True 后才把 session 所有权转移给 lock 实例。
         self._session = session
         return True
 
@@ -114,13 +126,36 @@ class PostgresAdvisoryLock:
         self._session = None
         if session is None:
             return
+        await _finish_lock_cleanup(session, self._key, unlock=True)
+
+
+async def _finish_lock_cleanup(
+    session: AsyncSession, key: int, *, unlock: bool
+) -> None:
+    """shield unlock/close，并保证 unlock 异常也不会跳过 session.close。"""
+
+    async def cleanup() -> None:
         try:
-            await session.scalar(
-                text("SELECT pg_advisory_unlock(:lock_key)"),
-                {"lock_key": self._key},
-            )
+            if unlock:
+                await session.scalar(
+                    text("SELECT pg_advisory_unlock(:lock_key)"),
+                    {"lock_key": key},
+                )
         finally:
             await session.close()
+
+    cleanup_task = asyncio.create_task(cleanup())
+    cancelled = False
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            # 清理完成后由调用方继续传播原 cancellation。
+            cancelled = True
+            continue
+    await cleanup_task
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 class ObservationJob:
@@ -169,6 +204,17 @@ class ObservationJob:
             except Exception as error:  # noqa: BLE001 - pending 故障不阻断新周期采集
                 logger.error(
                     "observation job pending 恢复失败 as_of=%s error_type=%s",
+                    as_of,
+                    type(error).__name__,
+                )
+            stage = "resume_notifications"
+            try:
+                await self._notification.recover_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - 单个渠道故障不伪装采集结果
+                logger.error(
+                    "observation job 通知恢复失败 as_of=%s error_type=%s",
                     as_of,
                     type(error).__name__,
                 )

@@ -91,18 +91,33 @@ class ObservationScheduler:
         if self._closed:
             return
         self._accepting = False
+        failures: list[BaseException] = []
         if self._started:
-            self._scheduler.pause()
-            self._scheduler.remove_all_jobs()
+            for operation in (self._scheduler.pause, self._scheduler.remove_all_jobs):
+                try:
+                    operation()
+                except BaseException as error:  # 清理阶段必须继续处理其他资源。
+                    failures.append(error)
         current = asyncio.current_task()
         active = tuple(task for task in self._active_tasks if task is not current)
         if active:
-            await asyncio.gather(*active)
+            results = await asyncio.gather(*active, return_exceptions=True)
+            failures.extend(
+                result for result in results if isinstance(result, BaseException)
+            )
         if self._started:
-            self._scheduler.shutdown(wait=True)
+            try:
+                self._scheduler.shutdown(wait=True)
+            except BaseException as error:  # flush 仍必须执行。
+                failures.append(error)
             self._started = False
-        await asyncio.to_thread(self._evidence.flush)
+        try:
+            await asyncio.to_thread(self._evidence.flush)
+        except BaseException as error:
+            failures.append(error)
         self._closed = True
+        if failures:
+            raise failures[0]
 
     async def _scheduled_run(self) -> None:
         """把实际触发时刻规范到最近一个 UTC 五分钟槽。"""

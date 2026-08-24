@@ -232,8 +232,22 @@ class NotificationAttemptRecord(Base):
         ),
         CheckConstraint("channel IN ('WEB', 'FEISHU')", name="ck_notifications_channel"),
         CheckConstraint(
-            "status IN ('PENDING', 'SUCCEEDED', 'FAILED')",
+            "status IN ('PENDING', 'SUCCEEDED', 'FAILED', 'UNKNOWN')",
             name="ck_notifications_status",
+        ),
+        CheckConstraint("attempt_count >= 1", name="ck_notifications_attempt_count"),
+        Index(
+            "ix_notification_due_failed",
+            "next_attempt_at",
+            "signal_id",
+            postgresql_where=text("status = 'FAILED' AND next_attempt_at IS NOT NULL"),
+        ),
+        Index(
+            "uq_notification_delivery_barrier",
+            "signal_id",
+            "channel",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING', 'SUCCEEDED', 'UNKNOWN')"),
         ),
     )
 
@@ -252,6 +266,8 @@ class NotificationAttemptRecord(Base):
     response_snapshot: Mapped[dict[str, object]] = mapped_column(
         JSONB, nullable=False, default=dict
     )
+    attempt_count: Mapped[int] = mapped_column(nullable=False, default=1, server_default="1")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

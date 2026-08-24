@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -12,13 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from whysignal.agent.models import CitedClaim, InvestigationResult
 from whysignal.api.dependencies import AppDependencies
-from whysignal.evidence.models import (
-    EvidenceKind,
-    EvidenceLineage,
-    EvidenceRef,
-    IntegrityResult,
-)
+from whysignal.evidence.models import EvidenceKind, EvidenceRef
 from whysignal.evidence.port import EvidencePort
 from whysignal.persistence.models import SignalRecord
 from whysignal.persistence.repositories import UserFeedbackRepository
@@ -27,7 +25,7 @@ from whysignal.signals.models import SignalStatus
 router = APIRouter(prefix="/api/signals", tags=["signals"])
 
 _DISCLAIMER = "仅用于信息研究与风险观察，不构成投资建议，也不提供自动交易能力。"
-_STALE_AFTER_SECONDS = 30.0
+_VALIDATION_WARNING = "演示阈值，未经历史验证"
 
 
 class ApiClaim(BaseModel):
@@ -44,8 +42,10 @@ class DataFreshness(BaseModel):
 
     as_of: datetime
     latest_observed_at: datetime
+    oldest_component_observed_at: datetime
     age_seconds: float
     is_stale: bool
+    threshold_seconds: float
 
 
 class SignalDetailResponse(BaseModel):
@@ -54,6 +54,9 @@ class SignalDetailResponse(BaseModel):
     id: UUID
     instrument: str
     status: SignalStatus
+    pending: bool
+    validation_status: str
+    validation_warning: str | None
     summary: str
     rule_version: str
     window_start: datetime
@@ -76,6 +79,8 @@ class SignalListItem(BaseModel):
     id: UUID
     instrument: str
     status: SignalStatus
+    validation_status: str
+    validation_warning: str | None
     summary: str
     score: float
     window_start: datetime
@@ -177,6 +182,7 @@ def get_evidence_port(
 
 @router.get("", response_model=SignalListResponse)
 async def list_signals(
+    request: Request,
     session_factory: Annotated[
         async_sessionmaker[AsyncSession], Depends(get_session_factory)
     ],
@@ -189,7 +195,11 @@ async def list_signals(
     if status is not None:
         statement = statement.where(SignalRecord.status == status)
     if cursor is not None:
-        cursor_created_at, cursor_id = _decode_cursor(cursor)
+        cursor_created_at, cursor_id = _decode_cursor(
+            cursor,
+            secret=request.app.state.settings.cursor_secret,
+            status=status,
+        )
         statement = statement.where(
             or_(
                 SignalRecord.created_at < cursor_created_at,
@@ -207,7 +217,12 @@ async def list_signals(
     has_more = len(rows) > limit
     visible_rows = rows[:limit]
     next_cursor = (
-        _encode_cursor(visible_rows[-1].created_at, visible_rows[-1].id)
+        _encode_cursor(
+            visible_rows[-1].created_at,
+            visible_rows[-1].id,
+            secret=request.app.state.settings.cursor_secret,
+            status=status,
+        )
         if has_more
         else None
     )
@@ -250,11 +265,13 @@ async def get_signal_evidence(
         raise _api_error(409, "EVIDENCE_NOT_READY", "信号依据尚未完成")
     try:
         root_ref = _evidence_ref(raw_ref)
-        lineage, integrity = await asyncio.to_thread(
-            _load_evidence,
-            evidence_port,
-            root_ref,
-        )
+        integrity = await asyncio.to_thread(evidence_port.verify_integrity, root_ref)
+    except Exception as error:  # noqa: BLE001 - 外部存储细节不得进入 HTTP 响应
+        raise _api_error(409, "EVIDENCE_UNAVAILABLE", "信号依据暂时不可用") from error
+    if not integrity.valid:
+        raise _api_error(409, "EVIDENCE_INTEGRITY_FAILED", "信号依据完整性校验失败")
+    try:
+        lineage = await asyncio.to_thread(evidence_port.get_lineage, root_ref)
     except Exception as error:  # noqa: BLE001 - 外部存储细节不得进入 HTTP 响应
         raise _api_error(409, "EVIDENCE_UNAVAILABLE", "信号依据暂时不可用") from error
     return SignalEvidenceResponse(
@@ -324,25 +341,47 @@ async def submit_signal_feedback(
 def _detail_response(signal: SignalRecord) -> SignalDetailResponse:
     """把数据库事实快照映射为稳定且不泄漏内部信息的响应。"""
     snapshot = signal.snapshot
-    raw_result = snapshot.get("investigation_result", {})
-    if not isinstance(raw_result, dict):
-        raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用")
+    status = SignalStatus(signal.status)
+    validation_status, validation_warning = _validation_metadata(snapshot)
+    pending = status in (SignalStatus.CANDIDATE, SignalStatus.INVESTIGATING)
+    raw_result = snapshot.get("investigation_result")
+    if pending:
+        result: InvestigationResult | None = None
+    else:
+        try:
+            result = InvestigationResult.model_validate(raw_result)
+        except (TypeError, ValueError) as error:
+            raise _api_error(
+                409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用"
+            ) from error
+        expected_decision = {
+            SignalStatus.NOTIFIED: "NOTIFY",
+            SignalStatus.SUPPRESSED: "SUPPRESS",
+            SignalStatus.INCONCLUSIVE: "INCONCLUSIVE",
+        }.get(status)
+        if expected_decision is not None and result.decision != expected_decision:
+            raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用")
     freshness = _data_freshness(snapshot)
     return SignalDetailResponse(
         id=signal.id,
         instrument=signal.instrument,
-        status=SignalStatus(signal.status),
+        status=status,
+        pending=pending,
+        validation_status=validation_status,
+        validation_warning=validation_warning,
         summary=signal.summary,
         rule_version=signal.rule_version,
         window_start=signal.window_start,
         window_end=signal.window_end,
-        confirmed_facts=_claims(raw_result, "confirmed_facts"),
-        supporting_evidence=_claims(raw_result, "supporting_evidence"),
-        counter_evidence=_claims(raw_result, "counter_evidence"),
-        unknowns=_string_list(raw_result, "unknowns"),
-        explanation=str(raw_result.get("explanation", "")),
-        confidence=_optional_float(raw_result.get("confidence")),
-        next_conditions=_string_list(raw_result, "next_conditions"),
+        confirmed_facts=_validated_claims(result.confirmed_facts) if result else [],
+        supporting_evidence=(
+            _validated_claims(result.supporting_evidence) if result else []
+        ),
+        counter_evidence=_validated_claims(result.counter_evidence) if result else [],
+        unknowns=list(result.unknowns) if result else ["调查仍在进行，尚无终态结论"],
+        explanation=result.explanation if result else "调查处理中",
+        confidence=result.confidence if result else None,
+        next_conditions=list(result.next_conditions) if result else ["等待调查完成"],
         data_freshness=freshness,
         disclaimer=_DISCLAIMER,
         evidence_url=f"/api/signals/{signal.id}/evidence",
@@ -351,10 +390,13 @@ def _detail_response(signal: SignalRecord) -> SignalDetailResponse:
 
 def _list_item(signal: SignalRecord) -> SignalListItem:
     """只映射列表需要的字段，不透传内部 JSON 快照。"""
+    validation_status, validation_warning = _validation_metadata(signal.snapshot)
     return SignalListItem(
         id=signal.id,
         instrument=signal.instrument,
         status=SignalStatus(signal.status),
+        validation_status=validation_status,
+        validation_warning=validation_warning,
         summary=signal.summary,
         score=signal.score,
         window_start=signal.window_start,
@@ -384,38 +426,55 @@ def _reference_response(ref: EvidenceRef) -> EvidenceReferenceResponse:
     )
 
 
-def _load_evidence(
-    evidence_port: EvidencePort, root_ref: EvidenceRef
-) -> tuple[EvidenceLineage, IntegrityResult]:
-    """在同一 worker 线程顺序读取 lineage 与完整性，避免并发访问同步 adapter。"""
-    return (
-        evidence_port.get_lineage(root_ref),
-        evidence_port.verify_integrity(root_ref),
-    )
-
-
-def _encode_cursor(created_at: datetime, signal_id: UUID) -> str:
-    """把排序键编码为不含 SQL 结构的 URL-safe 游标。"""
+def _encode_cursor(
+    created_at: datetime,
+    signal_id: UUID,
+    *,
+    secret: str,
+    status: SignalStatus | None,
+) -> str:
+    """把版本、过滤器和排序键编码为 HMAC 签名 URL-safe 游标。"""
     raw = json.dumps(
-        {"created_at": created_at.isoformat(), "id": str(signal_id)},
+        {
+            "v": 1,
+            "status": status.value if status is not None else None,
+            "created_at": created_at.isoformat(),
+            "id": str(signal_id),
+        },
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    signature = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()
+    return f"{_base64_encode(raw)}.{_base64_encode(signature)}"
 
 
-def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
-    """严格解析客户端游标，格式错误稳定归类为 422。"""
+def _decode_cursor(
+    cursor: str,
+    *,
+    secret: str,
+    status: SignalStatus | None,
+) -> tuple[datetime, UUID]:
+    """验证版本、签名和 status 绑定，任何异常统一归类 INVALID_CURSOR。"""
     try:
-        padding = "=" * (-len(cursor) % 4)
-        raw = base64.b64decode(
-            cursor + padding,
-            altchars=b"-_",
-            validate=True,
-        )
+        encoded_payload, encoded_signature = cursor.split(".", maxsplit=1)
+        raw = _base64_decode(encoded_payload)
+        supplied_signature = _base64_decode(encoded_signature)
+        expected_signature = hmac.new(
+            secret.encode("utf-8"), raw, hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(supplied_signature, expected_signature):
+            raise ValueError("游标签名不匹配")
         payload = json.loads(raw)
-        if not isinstance(payload, dict) or set(payload) != {"created_at", "id"}:
+        if not isinstance(payload, dict) or set(payload) != {
+            "v",
+            "status",
+            "created_at",
+            "id",
+        }:
             raise ValueError("游标字段不完整")
+        expected_status = status.value if status is not None else None
+        if payload["v"] != 1 or payload["status"] != expected_status:
+            raise ValueError("游标版本或过滤器不匹配")
         created_at = _utc_datetime(payload["created_at"])
         signal_id = UUID(str(payload["id"]))
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
@@ -423,34 +482,43 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
     return created_at, signal_id
 
 
-def _claims(result: dict[str, object], field_name: str) -> list[ApiClaim]:
-    """校验并复制模型声明，避免将任意快照结构透传给客户端。"""
-    raw_value = result.get(field_name, [])
-    if not isinstance(raw_value, list):
-        raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用")
-    try:
-        return [ApiClaim.model_validate(item) for item in raw_value]
-    except ValueError as error:
-        raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用") from error
+def _base64_encode(value: bytes) -> str:
+    """输出不带 padding 的 URL-safe Base64。"""
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
-def _string_list(result: dict[str, object], field_name: str) -> list[str]:
-    """只接受字符串列表，拒绝破损快照被静默转换。"""
-    raw_value = result.get(field_name, [])
-    if not isinstance(raw_value, list) or not all(
-        isinstance(item, str) for item in raw_value
+def _base64_decode(value: str) -> bytes:
+    """严格解析 URL-safe Base64，拒绝非规范字符。"""
+    padding = "=" * (-len(value) % 4)
+    decoded = base64.b64decode(value + padding, altchars=b"-_", validate=True)
+    if _base64_encode(decoded) != value:
+        raise ValueError("Base64 编码不规范")
+    return decoded
+
+
+def _validated_claims(claims: list[CitedClaim]) -> list[ApiClaim]:
+    """从严格 InvestigationResult 复制公共 claim 字段。"""
+    return [
+        ApiClaim(claim=item.claim, evidence_refs=list(item.evidence_refs))
+        for item in claims
+    ]
+
+
+def _validation_metadata(snapshot: dict[str, object]) -> tuple[str, str | None]:
+    """验证持久化规则状态一致，并为未验证默认阈值给出显式中文警告。"""
+    validation_status = snapshot.get("validation_status")
+    rule_config = snapshot.get("rule_config")
+    if not isinstance(rule_config, dict):
+        # 列表历史记录仍必须带顶层状态；详情 freshness 会进一步拒绝缺失配置。
+        if validation_status == "UNVALIDATED_DEMO_DEFAULT":
+            return validation_status, _VALIDATION_WARNING
+        raise _api_error(409, "SIGNAL_RULE_CONFIG_INVALID", "信号规则配置不可用")
+    if (
+        validation_status != "UNVALIDATED_DEMO_DEFAULT"
+        or rule_config.get("validation_status") != validation_status
     ):
-        raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用")
-    return list(raw_value)
-
-
-def _optional_float(value: object) -> float | None:
-    """将完成调查后的数值置信度映射为 JSON 数值。"""
-    if value is None:
-        return None
-    if not isinstance(value, int | float) or isinstance(value, bool):
-        raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用")
-    return float(value)
+        raise _api_error(409, "SIGNAL_RULE_CONFIG_INVALID", "信号规则配置不可用")
+    return validation_status, _VALIDATION_WARNING
 
 
 def _data_freshness(snapshot: dict[str, object]) -> DataFreshness:
@@ -461,14 +529,23 @@ def _data_freshness(snapshot: dict[str, object]) -> DataFreshness:
     try:
         as_of = _utc_datetime(snapshot["as_of"])
         latest = _utc_datetime(feature["latest_observed_at"])
+        oldest = _utc_datetime(feature["latest_snapshot_oldest_component_at"])
     except (KeyError, TypeError, ValueError) as error:
         raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号新鲜度快照不可用") from error
-    age_seconds = (as_of - latest).total_seconds()
+    rule_config = snapshot.get("rule_config")
+    if not isinstance(rule_config, dict):
+        raise _api_error(409, "SIGNAL_RULE_CONFIG_INVALID", "信号规则配置不可用")
+    threshold = rule_config.get("max_staleness_seconds")
+    if not isinstance(threshold, int) or isinstance(threshold, bool) or threshold < 0:
+        raise _api_error(409, "SIGNAL_RULE_CONFIG_INVALID", "信号规则配置不可用")
+    age_seconds = (as_of - oldest).total_seconds()
     return DataFreshness(
         as_of=as_of,
         latest_observed_at=latest,
+        oldest_component_observed_at=oldest,
         age_seconds=age_seconds,
-        is_stale=age_seconds > _STALE_AFTER_SECONDS or age_seconds < 0,
+        is_stale=age_seconds > threshold or age_seconds < 0,
+        threshold_seconds=float(threshold),
     )
 
 

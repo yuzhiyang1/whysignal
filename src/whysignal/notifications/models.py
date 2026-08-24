@@ -26,7 +26,11 @@ class SignalNotificationCard(BaseModel):
     summary: str
     data_as_of: datetime
     latest_observed_at: datetime
+    oldest_component_observed_at: datetime
     data_age_seconds: float
+    data_freshness_threshold_seconds: float = Field(ge=0)
+    validation_status: str
+    validation_warning: str | None
     confirmed_facts: list[NotificationClaim]
     supporting_evidence: list[NotificationClaim]
     counter_evidence: list[NotificationClaim]
@@ -38,7 +42,9 @@ class SignalNotificationCard(BaseModel):
     feedback_url: str
     disclaimer: str
 
-    @field_validator("data_as_of", "latest_observed_at")
+    @field_validator(
+        "data_as_of", "latest_observed_at", "oldest_component_observed_at"
+    )
     @classmethod
     def require_utc(cls, value: datetime) -> datetime:
         """飞书卡片只展示明确 UTC 的市场事实时间。"""
@@ -71,7 +77,7 @@ class NotificationDeliveryOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     signal_id: UUID
-    status: Literal["SUCCEEDED", "FAILED", "SKIPPED"]
+    status: Literal["SUCCEEDED", "FAILED", "UNKNOWN", "SKIPPED"]
     attempt_id: UUID | None = None
     retryable: bool = False
     reason: str | None = None

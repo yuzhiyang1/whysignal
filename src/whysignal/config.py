@@ -31,7 +31,16 @@ class Settings(BaseSettings):
     model_name: str = "gpt-4.1-mini"
     feishu_webhook_url: str = ""
     web_base_url: str = "http://localhost:5173"
+    cursor_secret: str = "whysignal-demo-cursor-secret-change-me"
     semantica_path: Path = Path("./data/semantica/")
+
+    @field_validator("cursor_secret")
+    @classmethod
+    def require_cursor_secret_strength(cls, value: str) -> str:
+        """游标签名密钥至少 32 字符，避免短口令被离线猜测。"""
+        if len(value.encode("utf-8")) < 32:
+            raise ValueError("cursor_secret 至少需要 32 字节")
+        return value
 
     @field_validator("feishu_webhook_url")
     @classmethod

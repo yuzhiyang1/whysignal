@@ -8,7 +8,7 @@ from hashlib import sha256
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -658,6 +658,227 @@ class NotificationRepository:
                 )
             ),
         )
+
+    async def find_delivery_barrier(
+        self, *, signal_id: UUID, channel: str
+    ) -> NotificationAttemptRecord | None:
+        """读取已成功或可能已发送的 attempt；这些状态都禁止自动重放。"""
+        return cast(
+            NotificationAttemptRecord | None,
+            await self._session.scalar(
+                select(NotificationAttemptRecord)
+                .where(
+                    NotificationAttemptRecord.signal_id == signal_id,
+                    NotificationAttemptRecord.channel == channel,
+                    NotificationAttemptRecord.status.in_(
+                        ("PENDING", "SUCCEEDED", "UNKNOWN")
+                    ),
+                )
+                .with_for_update()
+            ),
+        )
+
+    async def find_latest(
+        self, *, signal_id: UUID, channel: str
+    ) -> NotificationAttemptRecord | None:
+        """读取最近一次尝试，供有限重试与 payload 一致性决策。"""
+        return cast(
+            NotificationAttemptRecord | None,
+            await self._session.scalar(
+                select(NotificationAttemptRecord)
+                .where(
+                    NotificationAttemptRecord.signal_id == signal_id,
+                    NotificationAttemptRecord.channel == channel,
+                )
+                .order_by(
+                    NotificationAttemptRecord.attempt_count.desc(),
+                    NotificationAttemptRecord.created_at.desc(),
+                    NotificationAttemptRecord.id.desc(),
+                )
+                .limit(1)
+            ),
+        )
+
+    async def list_due_signal_ids(
+        self,
+        *,
+        channel: str,
+        now: datetime,
+        max_attempts: int,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        """列出未投递的新 NOTIFIED 与到期 FAILED，排除任何不确定/成功屏障。"""
+        attempts = NotificationAttemptRecord
+        any_attempt = exists(
+            select(attempts.id).where(
+                attempts.signal_id == SignalRecord.id,
+                attempts.channel == channel,
+            )
+        )
+        barrier = exists(
+            select(attempts.id).where(
+                attempts.signal_id == SignalRecord.id,
+                attempts.channel == channel,
+                attempts.status.in_(("PENDING", "SUCCEEDED", "UNKNOWN")),
+            )
+        )
+        due_failed = exists(
+            select(attempts.id).where(
+                attempts.signal_id == SignalRecord.id,
+                attempts.channel == channel,
+                attempts.status == "FAILED",
+                attempts.next_attempt_at.is_not(None),
+                attempts.next_attempt_at <= now,
+                attempts.attempt_count < max_attempts,
+            )
+        )
+        rows = await self._session.scalars(
+            select(SignalRecord.id)
+            .where(
+                SignalRecord.status == SignalStatus.NOTIFIED,
+                ~barrier,
+                or_(~any_attempt, due_failed),
+            )
+            .order_by(SignalRecord.created_at, SignalRecord.id)
+            .limit(limit)
+        )
+        return tuple(rows)
+
+    async def quarantine_stale_pending(
+        self, *, channel: str, stale_before: datetime
+    ) -> int:
+        """把进程遗留 PENDING 置为 UNKNOWN；它们可能已经完成外发。"""
+        result = await self._session.execute(
+            update(NotificationAttemptRecord)
+            .where(
+                NotificationAttemptRecord.channel == channel,
+                NotificationAttemptRecord.status == "PENDING",
+                NotificationAttemptRecord.created_at <= stale_before,
+            )
+            .values(
+                status="UNKNOWN",
+                error_message="PENDING_RECOVERED_AS_UNKNOWN",
+                next_attempt_at=None,
+            )
+            .returning(NotificationAttemptRecord.id)
+        )
+        return len(tuple(result.scalars()))
+
+    async def create_pending(
+        self,
+        *,
+        attempt_id: UUID,
+        signal_id: UUID,
+        channel: str,
+        idempotency_key: str,
+        response_snapshot: Mapping[str, JsonValue],
+        attempt_count: int = 1,
+    ) -> NotificationAttemptRecord:
+        """创建预发送 PENDING；调用方必须在跨 HTTP 边界前提交事务。"""
+        if attempt_count < 1:
+            raise ValueError("attempt_count 必须大于 0")
+        # 一旦开始下一次 retry，旧 FAILED 不再留在 due 队列中。
+        await self._session.execute(
+            update(NotificationAttemptRecord)
+            .where(
+                NotificationAttemptRecord.signal_id == signal_id,
+                NotificationAttemptRecord.channel == channel,
+                NotificationAttemptRecord.status == "FAILED",
+            )
+            .values(next_attempt_at=None)
+        )
+        attempt = NotificationAttemptRecord(
+            id=attempt_id,
+            signal_id=signal_id,
+            channel=channel,
+            status="PENDING",
+            idempotency_key=idempotency_key,
+            response_snapshot=dict(response_snapshot),
+            attempt_count=attempt_count,
+        )
+        self._session.add(attempt)
+        await self._session.flush()
+        return attempt
+
+    async def mark_succeeded(
+        self,
+        *,
+        attempt_id: UUID,
+        provider_message_id: str,
+        delivered_at: datetime,
+        http_status: int,
+    ) -> NotificationAttemptRecord:
+        """把本次 PENDING 原子推进为 SUCCEEDED，不另造第二条历史。"""
+        attempt = await self._session.scalar(
+            select(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.id == attempt_id)
+            .with_for_update()
+        )
+        if attempt is None:
+            raise KeyError(f"通知 attempt 不存在：{attempt_id}")
+        if attempt.status != "PENDING":
+            raise NotificationIdempotencyConflict("通知 attempt 已离开 PENDING")
+        attempt.status = "SUCCEEDED"
+        attempt.provider_message_id = provider_message_id
+        attempt.delivered_at = delivered_at
+        attempt.response_snapshot = {
+            **attempt.response_snapshot,
+            "http_status": http_status,
+        }
+        await self._session.flush()
+        return attempt
+
+    async def mark_failed(
+        self,
+        *,
+        attempt_id: UUID,
+        error_message: str,
+        response_snapshot: Mapping[str, JsonValue],
+        next_attempt_at: datetime | None = None,
+    ) -> NotificationAttemptRecord:
+        """把收到明确失败响应的 PENDING 推进为可审计 FAILED。"""
+        attempt = await self._session.scalar(
+            select(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.id == attempt_id)
+            .with_for_update()
+        )
+        if attempt is None:
+            raise KeyError(f"通知 attempt 不存在：{attempt_id}")
+        if attempt.status != "PENDING":
+            raise NotificationIdempotencyConflict("通知 attempt 已离开 PENDING")
+        attempt.status = "FAILED"
+        attempt.error_message = error_message
+        attempt.next_attempt_at = next_attempt_at
+        attempt.response_snapshot = {
+            **attempt.response_snapshot,
+            **dict(response_snapshot),
+        }
+        await self._session.flush()
+        return attempt
+
+    async def mark_unknown(
+        self,
+        *,
+        attempt_id: UUID,
+        error_message: str,
+    ) -> NotificationAttemptRecord:
+        """把无法证明送达与否的 PENDING 保守推进为不可自动重试 UNKNOWN。"""
+        attempt = await self._session.scalar(
+            select(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.id == attempt_id)
+            .with_for_update()
+        )
+        if attempt is None:
+            raise KeyError(f"通知 attempt 不存在：{attempt_id}")
+        if attempt.status == "UNKNOWN":
+            return attempt
+        if attempt.status != "PENDING":
+            raise NotificationIdempotencyConflict("通知 attempt 已离开 PENDING")
+        attempt.status = "UNKNOWN"
+        attempt.error_message = error_message
+        attempt.next_attempt_at = None
+        await self._session.flush()
+        return attempt
 
     async def record_failure(
         self,
