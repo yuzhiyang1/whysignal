@@ -9,6 +9,7 @@ from whysignal.evidence.models import (
     EvidenceFeature,
     EvidenceLineage,
     EvidenceObservation,
+    EvidenceOutcome,
     EvidenceRef,
     EvidenceRuleCondition,
     EvidenceSignalCandidate,
@@ -56,6 +57,15 @@ class EvidencePort(Protocol):
         used_refs: Sequence[EvidenceRef],
     ) -> EvidenceRef:
         """持久化 Agent 决策，明确区分父 Candidate 与实际引用。"""
+        ...
+
+    def record_outcome(
+        self,
+        outcome: EvidenceOutcome,
+        candidate_ref: EvidenceRef,
+        observation_refs: Sequence[EvidenceRef],
+    ) -> EvidenceRef:
+        """持久化由 Candidate 与到期后实际计算窗口派生的 Outcome。"""
         ...
 
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:

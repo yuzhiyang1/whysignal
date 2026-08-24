@@ -1,6 +1,9 @@
+import json
 import os
+import sqlite3
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -9,12 +12,25 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from whysignal.evidence.models import EvidenceKind, EvidenceRef, EvidenceRelationType
+from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.persistence.models import SignalOutcomeRecord, SignalRecord
 from whysignal.replay.models import ReplayRequest
-from whysignal.replay.service import run_replay
+from whysignal.replay.service import run_replay, summarize_candidate_attempts
 
 _DEMO_PATH = Path("data/demo/btc_short_crowding.json")
 _CANDIDATE_AS_OF = datetime(2026, 8, 1, 0, 30, tzinfo=UTC)
+
+
+def test_candidate_attempt_statistics_count_repeated_idempotency_keys() -> None:
+    """重复数必须来自真实候选尝试键，不能由报告层写死。"""
+    first_key = "a" * 64
+    second_key = "b" * 64
+    stats = summarize_candidate_attempts((first_key, first_key, second_key))
+
+    assert stats.attempt_count == 3
+    assert stats.unique_accepted_count == 2
+    assert stats.duplicate_count == 1
 
 
 @pytest_asyncio.fixture
@@ -66,6 +82,81 @@ async def test_replay_hides_future_snapshots_from_feature_rule_and_investigator(
 
 
 @pytest.mark.asyncio
+async def test_suppress_count_comes_from_real_investigation_decision(
+    replay_database_url: str,
+    tmp_path: Path,
+) -> None:
+    """反向上下文超过规则支持项时，真实 Fake Provider 决策必须计入压制数。"""
+    payload = json.loads(_DEMO_PATH.read_text(encoding="utf-8"))
+    payload["contexts"] = [
+        {
+            "external_id": f"synthetic-counter-{index}",
+            "occurred_at": f"2026-08-01T00:{20 + index:02d}:00Z",
+            "fact": f"合成演示反向上下文 {index}",
+            "role": "COUNTER",
+        }
+        for index in range(7)
+    ]
+    suppress_dataset = tmp_path / "suppress-demo.json"
+    suppress_dataset.write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    report = await run_replay(
+        ReplayRequest(
+            dataset_path=suppress_dataset,
+            database_url=replay_database_url,
+            candidate_as_of=_CANDIDATE_AS_OF,
+            evaluation_as_of=datetime(2026, 8, 1, 0, 54, 59, tzinfo=UTC),
+            semantica_provenance_path=tmp_path / "provenance.db",
+            semantica_state_path=tmp_path / "agent-state",
+        )
+    )
+
+    assert report.candidate_count == 1
+    assert report.suppressed_count == 1
+    assert report.notification_count == 0
+    assert report.notification_count_definition == "NOTIFIED_DECISION_COUNT"
+
+
+@pytest.mark.asyncio
+async def test_semantica_outcome_failure_does_not_publish_postgresql_success(
+    replay_database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Semantica 写入失败时 PG 保持 NOTIFIED，幂等重试再完成双存储。"""
+    request = ReplayRequest(
+        dataset_path=_DEMO_PATH,
+        database_url=replay_database_url,
+        candidate_as_of=_CANDIDATE_AS_OF,
+        evaluation_as_of=datetime(2026, 8, 1, 0, 55, tzinfo=UTC),
+        semantica_provenance_path=tmp_path / "provenance.db",
+        semantica_state_path=tmp_path / "agent-state",
+    )
+    original = SemanticaAdapter.record_outcome
+
+    def _fail_outcome(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise RuntimeError("injected Semantica outcome failure")
+
+    monkeypatch.setattr(SemanticaAdapter, "record_outcome", _fail_outcome)
+    with pytest.raises(RuntimeError, match="injected Semantica outcome failure"):
+        await run_replay(request)
+
+    assert await _count_outcomes(replay_database_url) == 0
+    assert _count_semantica_outcomes(request.semantica_provenance_path) == 0
+
+    monkeypatch.setattr(SemanticaAdapter, "record_outcome", original)
+    report = await run_replay(request)
+
+    assert report.evaluated_outcome_count == 1
+    assert await _count_outcomes(replay_database_url) == 1
+    assert _count_semantica_outcomes(request.semantica_provenance_path) == 1
+
+
+@pytest.mark.asyncio
 async def test_outcome_is_embargoed_until_evaluation_due_at(
     replay_database_url: str,
     tmp_path: Path,
@@ -88,6 +179,7 @@ async def test_outcome_is_embargoed_until_evaluation_due_at(
     assert before_due.evaluated_outcome_count == 0
     assert before_due.outcomes == ()
     assert await _count_outcomes(replay_database_url) == 0
+    assert _count_semantica_outcomes(common["semantica_provenance_path"]) == 0
 
     at_due = await run_replay(
         ReplayRequest(
@@ -102,7 +194,43 @@ async def test_outcome_is_embargoed_until_evaluation_due_at(
     assert outcome.evaluation_due_at == datetime(2026, 8, 1, 0, 55, tzinfo=UTC)
     assert outcome.evaluated_at == datetime(2026, 8, 1, 0, 55, tzinfo=UTC)
     assert outcome.direction == "DOWN"
+    assert outcome.realized_return_pct == Decimal("-1.4925")
+    assert outcome.max_abs_move_pct == Decimal("1.4925")
     assert await _count_outcomes(replay_database_url) == 1
+    record = await _read_outcome(replay_database_url)
+    outcome_ref = _evidence_ref(record.snapshot["outcome_evidence_ref"])
+    restarted = SemanticaAdapter(
+        common["semantica_provenance_path"],
+        common["semantica_state_path"],
+    )
+    lineage = restarted.get_lineage(outcome_ref)
+    entry = next(item for item in lineage.entries if item.ref == outcome_ref)
+    derived_ids = set(lineage.related_ids(EvidenceRelationType.WAS_DERIVED_FROM))
+    refs_by_id = {item.entity_id: item for item in lineage.refs}
+    candidate_refs = [
+        refs_by_id[entity_id]
+        for entity_id in derived_ids
+        if refs_by_id[entity_id].kind is EvidenceKind.SIGNAL_CANDIDATE
+    ]
+    observation_refs = [
+        refs_by_id[entity_id]
+        for entity_id in derived_ids
+        if refs_by_id[entity_id].kind is EvidenceKind.OBSERVATION
+    ]
+
+    assert outcome.evidence_ref == outcome_ref.entity_id
+    assert outcome_ref.kind is EvidenceKind.OUTCOME
+    assert entry.metadata["signal_id"] == str(record.signal_id)
+    assert entry.metadata["outcome_id"] == str(record.id)
+    assert entry.metadata["evaluation_as_of"] == "2026-08-01T00:55:00+00:00"
+    assert entry.metadata["evaluation_due_at"] == "2026-08-01T00:55:00+00:00"
+    assert len(candidate_refs) == 1
+    assert len(observation_refs) == 6
+    assert derived_ids == {
+        candidate_refs[0].entity_id,
+        *(item.entity_id for item in observation_refs),
+    }
+    assert restarted.verify_integrity(outcome_ref).valid is True
 
 
 async def _count_outcomes(database_url: str) -> int:
@@ -117,6 +245,40 @@ async def _count_outcomes(database_url: str) -> int:
         return count or 0
     finally:
         await engine.dispose()
+
+
+async def _read_outcome(database_url: str) -> SignalOutcomeRecord:
+    """读取唯一 Outcome，验证 PG 到 Semantica 的稳定引用。"""
+    engine = create_async_engine(database_url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            record = await session.scalar(select(SignalOutcomeRecord))
+        assert record is not None
+        return record
+    finally:
+        await engine.dispose()
+
+
+def _evidence_ref(payload: object) -> EvidenceRef:
+    """从 PostgreSQL Outcome 快照恢复稳定 EvidenceRef。"""
+    assert isinstance(payload, dict)
+    return EvidenceRef(
+        entity_id=str(payload["entity_id"]),
+        kind=EvidenceKind(str(payload["kind"])),
+        occurred_at=datetime.fromisoformat(str(payload["occurred_at"])),
+        content_hash=str(payload["content_hash"]),
+    )
+
+
+def _count_semantica_outcomes(provenance_path: object) -> int:
+    """直接读取真实 Semantica SQLite，确认 embargo 前没有 Outcome 实体。"""
+    with sqlite3.connect(Path(provenance_path)) as connection:
+        row = connection.execute(
+            "SELECT count(*) FROM provenance WHERE entity_type = 'Outcome'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
 
 
 async def _truncate_replay_state(

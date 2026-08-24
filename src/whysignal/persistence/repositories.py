@@ -371,6 +371,7 @@ class SignalOutcomeRepository:
     async def get_or_create(
         self,
         *,
+        outcome_id: UUID,
         signal_id: UUID,
         evaluated_at: datetime,
         evaluation_window_end: datetime,
@@ -394,6 +395,7 @@ class SignalOutcomeRepository:
         statement = (
             insert(SignalOutcomeRecord)
             .values(
+                id=outcome_id,
                 signal_id=signal_id,
                 evaluated_at=evaluated_at,
                 evaluation_window_end=evaluation_window_end,
@@ -412,7 +414,8 @@ class SignalOutcomeRepository:
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("Outcome 幂等冲突后未找到原记录")
         matches = (
-            existing.evaluated_at == evaluated_at
+            existing.id == outcome_id
+            and existing.evaluated_at == evaluated_at
             and existing.evaluation_window_end == evaluation_window_end
             and existing.direction == direction
             and Decimal(str(existing.realized_return_pct)) == realized_return_pct

@@ -176,9 +176,27 @@ class ReplayOutcome(BaseModel):
 
     evaluation_due_at: datetime
     evaluated_at: datetime
+    evidence_ref: str = Field(pattern=r"^whysignal:outcome:[0-9a-f]{64}$")
     direction: Literal["UP", "DOWN", "FLAT"]
     realized_return_pct: Decimal
     max_abs_move_pct: Decimal
+
+
+class CandidateAttemptStatistics(BaseModel):
+    """同一次执行中按规则幂等键归并的候选尝试统计。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    attempt_count: int = Field(ge=0)
+    unique_accepted_count: int = Field(ge=0)
+    duplicate_count: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> Self:
+        """重复尝试数必须等于总尝试数减去唯一接受数。"""
+        if self.unique_accepted_count + self.duplicate_count != self.attempt_count:
+            raise ValueError("候选尝试统计不一致")
+        return self
 
 
 class ReplayReport(BaseModel):
@@ -190,8 +208,11 @@ class ReplayReport(BaseModel):
     data_classification: Literal["SYNTHETIC_DEMO"]
     disclaimer: str
     rule_version: Literal["short_crowding.v1"]
+    candidate_attempt_count: int = Field(ge=0)
+    unique_accepted_candidate_count: int = Field(ge=0)
     candidate_count: int = Field(ge=0)
     notification_count: int = Field(ge=0)
+    notification_count_definition: Literal["NOTIFIED_DECISION_COUNT"]
     suppressed_count: int = Field(ge=0)
     duplicate_count: int = Field(ge=0)
     duplicate_definition: str

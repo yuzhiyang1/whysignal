@@ -4,6 +4,7 @@ import json
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
@@ -16,12 +17,15 @@ from whysignal.evidence.models import (
     EvidenceFeature,
     EvidenceKind,
     EvidenceObservation,
+    EvidenceOutcome,
+    EvidenceRef,
     EvidenceRelationType,
     EvidenceRuleCondition,
     EvidenceSignalCandidate,
     ExportFormat,
 )
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
+from whysignal.replay.service import calculate_citation_correctness
 
 
 def test_observation_persists_across_adapter_restart(tmp_path: Path) -> None:
@@ -118,6 +122,42 @@ def test_tampered_sqlite_copy_fails_integrity(tmp_path: Path) -> None:
 
     assert integrity.valid is False
     assert "business_content_hash_mismatch" in integrity.failures
+
+
+def test_citation_correctness_rejects_missing_tampered_and_future_refs(
+    tmp_path: Path,
+) -> None:
+    """四种引用中只有一个边界内真实引用有效，比例必须精确为 25%。"""
+    adapter = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    valid = adapter.record_observation(_observation())
+    tampered_source = replace(
+        _observation(),
+        external_id="okx:tampered-ref",
+        content_hash=sha256(b"tampered-ref-source").hexdigest(),
+    )
+    persisted_tampered = adapter.record_observation(tampered_source)
+    tampered = replace(persisted_tampered, content_hash="0" * 64)
+    future_source = replace(
+        _observation(),
+        external_id="okx:future-ref",
+        observed_at=datetime(2026, 8, 24, 0, 10, tzinfo=UTC),
+        content_hash=sha256(b"future-ref-source").hexdigest(),
+    )
+    future = adapter.record_observation(future_source)
+    missing_id = "whysignal:observation:" + "f" * 64
+
+    result = calculate_citation_correctness(
+        (valid.entity_id, tampered.entity_id, future.entity_id, missing_id),
+        {
+            valid.entity_id: valid,
+            tampered.entity_id: tampered,
+            future.entity_id: future,
+        },
+        adapter,
+        as_of=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+    )
+
+    assert result == Decimal("25.0000")
 
 
 def test_json_export_contains_root_entity_id(tmp_path: Path) -> None:
@@ -311,6 +351,125 @@ def test_candidate_and_decision_keep_explicit_provenance_roles(tmp_path: Path) -
         _semantica_uri(feature_ref.entity_id),
         _semantica_uri(condition_ref.entity_id),
     }
+
+
+def test_outcome_survives_restart_with_candidate_and_evaluation_window_lineage(
+    tmp_path: Path,
+) -> None:
+    """Outcome 必须作为一等实体持久化，并派生自候选与实际价格窗口。"""
+    provenance_path = tmp_path / "provenance.db"
+    state_path = tmp_path / "agent_state"
+    adapter = SemanticaAdapter(provenance_path, state_path)
+    outcome, outcome_ref, candidate_ref, observation_refs = _record_outcome_graph(adapter)
+    del adapter
+    restarted = SemanticaAdapter(provenance_path, state_path)
+    lineage = restarted.get_lineage(outcome_ref)
+    outcome_entry = next(item for item in lineage.entries if item.ref == outcome_ref)
+
+    assert outcome_ref.kind is EvidenceKind.OUTCOME
+    assert lineage.related_ids(EvidenceRelationType.WAS_DERIVED_FROM) == (
+        candidate_ref.entity_id,
+        *(ref.entity_id for ref in observation_refs),
+    )
+    assert outcome_entry.metadata == {
+        "candidate_key": "candidate-outcome",
+        "outcome_id": "outcome-business-id",
+        "signal_id": "signal-business-id",
+        "evaluation_as_of": "2026-08-24T00:30:00+00:00",
+        "evaluation_due_at": "2026-08-24T00:30:00+00:00",
+        "direction": "DOWN",
+        "realized_return_pct": "-1.4925",
+        "max_abs_move_pct": "1.4925",
+        "evaluation_version": "outcome.v1",
+    }
+    assert restarted.record_outcome(outcome, candidate_ref, observation_refs) == outcome_ref
+    assert restarted.verify_integrity(outcome_ref).valid is True
+
+
+def test_outcome_source_tamper_fails_integrity_and_idempotent_retry(
+    tmp_path: Path,
+) -> None:
+    """Outcome 的 Semantica source 被篡改后，读取校验与重试都必须失败关闭。"""
+    provenance_path = tmp_path / "provenance.db"
+    adapter = SemanticaAdapter(provenance_path, tmp_path / "agent_state")
+    outcome, outcome_ref, candidate_ref, observation_refs = _record_outcome_graph(adapter)
+    with sqlite3.connect(provenance_path) as connection:
+        row = connection.execute(
+            "SELECT source_document FROM provenance WHERE entity_id = ?",
+            (outcome_ref.entity_id,),
+        ).fetchone()
+        assert row is not None
+        connection.execute(
+            "UPDATE provenance SET source_document = ? WHERE entity_id = ?",
+            (
+                str(row[0]).replace("whysignal:signal-outcome", "tampered-source"),
+                outcome_ref.entity_id,
+            ),
+        )
+
+    restarted = SemanticaAdapter(provenance_path, tmp_path / "restarted-state")
+    integrity = restarted.verify_integrity(outcome_ref)
+
+    assert integrity.valid is False
+    with pytest.raises(RuntimeError, match="完整性校验失败"):
+        restarted.record_outcome(outcome, candidate_ref, observation_refs)
+
+
+def _record_outcome_graph(
+    adapter: SemanticaAdapter,
+) -> tuple[EvidenceOutcome, EvidenceRef, EvidenceRef, tuple[EvidenceRef, ...]]:
+    """创建最小 Candidate → Outcome 真实 Semantica 图。"""
+    start_ref = adapter.record_observation(_observation())
+    end_ref = adapter.record_observation(
+        replace(
+            _observation(),
+            external_id="okx:ticker:BTC-USDT-SWAP:2026-08-24T00:30:00Z",
+            observed_at=datetime(2026, 8, 24, 0, 30, tzinfo=UTC),
+            content_hash=sha256(b"btc-outcome-end").hexdigest(),
+            metadata={"last_price": "63044.8"},
+        )
+    )
+    feature_ref = adapter.record_derivation(_feature(), [start_ref])
+    condition_ref = adapter.record_rule_condition(
+        EvidenceRuleCondition(
+            external_id="condition:oi-rise:candidate-outcome",
+            evaluated_at=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+            name="OI_RISE",
+            passed=True,
+            content_hash=sha256(b"condition-outcome").hexdigest(),
+        ),
+        feature_ref,
+    )
+    candidate_ref = adapter.record_candidate(
+        EvidenceSignalCandidate(
+            external_id="candidate:outcome",
+            created_at=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+            rule_version="short_crowding.v1",
+            content_hash=sha256(b"candidate-outcome").hexdigest(),
+        ),
+        feature_ref,
+        [condition_ref],
+    )
+    outcome = EvidenceOutcome(
+        external_id="outcome:short-crowding:candidate-outcome:outcome.v1",
+        outcome_id="outcome-business-id",
+        signal_id="signal-business-id",
+        evaluated_at=datetime(2026, 8, 24, 0, 30, tzinfo=UTC),
+        evaluation_due_at=datetime(2026, 8, 24, 0, 30, tzinfo=UTC),
+        direction="DOWN",
+        realized_return_pct=Decimal("-1.4925"),
+        max_abs_move_pct=Decimal("1.4925"),
+        evaluation_version="outcome.v1",
+        content_hash=sha256(b"outcome-content").hexdigest(),
+        metadata={"candidate_key": "candidate-outcome"},
+    )
+    observation_refs = (start_ref, end_ref)
+    return (
+        outcome,
+        adapter.record_outcome(outcome, candidate_ref, observation_refs),
+        candidate_ref,
+        observation_refs,
+    )
 
 
 def _observation() -> EvidenceObservation:

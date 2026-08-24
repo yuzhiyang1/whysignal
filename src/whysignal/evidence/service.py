@@ -8,6 +8,7 @@ from whysignal.evidence.models import (
     EvidenceFeature,
     EvidenceLineage,
     EvidenceObservation,
+    EvidenceOutcome,
     EvidenceRef,
     EvidenceRuleCondition,
     EvidenceSignalCandidate,
@@ -60,6 +61,15 @@ class EvidenceService:
     ) -> EvidenceRef:
         """记录以 Candidate 为父实体且引用实际依据的 Agent 决策。"""
         return self._port.record_decision(decision, parent_ref, used_refs)
+
+    def record_outcome(
+        self,
+        outcome: EvidenceOutcome,
+        candidate_ref: EvidenceRef,
+        observation_refs: Sequence[EvidenceRef],
+    ) -> EvidenceRef:
+        """记录由候选和实际评估窗口共同派生的事后结果。"""
+        return self._port.record_outcome(outcome, candidate_ref, observation_refs)
 
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:
         """读取依据链。"""

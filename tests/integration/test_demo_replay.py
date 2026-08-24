@@ -1,7 +1,10 @@
+import json
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -54,16 +57,29 @@ async def test_synthetic_demo_replay_is_byte_identical_across_isolated_runs(
     database_url, session_factory = replay_database
     first = await _run(database_url, tmp_path / "run-1")
     assert first.candidate_count == 1
+    assert first.candidate_attempt_count == 1
+    assert first.unique_accepted_candidate_count == 1
     assert first.notification_count == 1
+    assert first.notification_count_definition == "NOTIFIED_DECISION_COUNT"
     assert first.suppressed_count == 0
     assert first.duplicate_count == 0
     assert first.citation_correctness_pct == 100
+    assert first.average_latency_seconds == Decimal("2.0000")
     assert first.fake_provider_call_count == 1
     assert first.evaluated_outcome_count == 1
     assert first.data_classification == "SYNTHETIC_DEMO"
     assert "不是真实 BTC 历史" in first.disclaimer
-    assert "预测准确率" not in type(first).model_fields
+    assert not any(
+        "accuracy" in key.casefold()
+        for key in _all_keys(first.model_dump(mode="json"))
+    )
     assert "首次命中外再次出现相同" in first.duplicate_definition
+    assert first.outcomes[0].direction == "DOWN"
+    assert first.outcomes[0].realized_return_pct == Decimal("-1.4925")
+    assert first.outcomes[0].max_abs_move_pct == Decimal("1.4925")
+    serialized_outcome = json.loads(first.model_dump_json())["outcomes"][0]
+    assert serialized_outcome["realized_return_pct"] == "-1.4925"
+    assert serialized_outcome["max_abs_move_pct"] == "1.4925"
     await _assert_persisted_demo_shape(session_factory)
 
     first_bytes = first.model_dump_json().encode("utf-8")
@@ -71,6 +87,19 @@ async def test_synthetic_demo_replay_is_byte_identical_across_isolated_runs(
     second = await _run(database_url, tmp_path / "run-2")
 
     assert second.model_dump_json().encode("utf-8") == first_bytes
+
+
+def _all_keys(value: Any) -> tuple[str, ...]:
+    """递归枚举报告键，防止任何层级暗示预测准确率。"""
+    if isinstance(value, dict):
+        return tuple(
+            key
+            for name, item in value.items()
+            for key in (str(name), *_all_keys(item))
+        )
+    if isinstance(value, list | tuple):
+        return tuple(key for item in value for key in _all_keys(item))
+    return ()
 
 
 async def _run(database_url: str, state_root: Path):

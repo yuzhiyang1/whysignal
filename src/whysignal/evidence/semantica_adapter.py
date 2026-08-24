@@ -27,6 +27,7 @@ from whysignal.evidence.models import (
     EvidenceLineage,
     EvidenceLineageEntry,
     EvidenceObservation,
+    EvidenceOutcome,
     EvidenceRef,
     EvidenceRelation,
     EvidenceRuleCondition,
@@ -384,6 +385,86 @@ class SemanticaAdapter:
         self._clear_decision_intent(ref)
         return ref
 
+    def record_outcome(
+        self,
+        outcome: EvidenceOutcome,
+        candidate_ref: EvidenceRef,
+        observation_refs: Sequence[EvidenceRef],
+    ) -> EvidenceRef:
+        """持久化 Outcome，并保留 Candidate 与实际评估观察的完整派生链。"""
+        if candidate_ref.kind is not EvidenceKind.SIGNAL_CANDIDATE:
+            raise ValueError("Outcome 的父实体必须是 SignalCandidate")
+        if not observation_refs or any(
+            ref.kind is not EvidenceKind.OBSERVATION for ref in observation_refs
+        ):
+            raise ValueError("Outcome 至少需要一个 Observation 评估来源")
+        if any(ref.occurred_at > outcome.evaluated_at for ref in observation_refs):
+            raise ValueError("Outcome 不能派生自 evaluation_as_of 之后的观察")
+        source_refs = (candidate_ref, *observation_refs)
+        self._require_existing_refs(source_refs)
+        ref = make_evidence_ref(
+            EvidenceKind.OUTCOME,
+            outcome.external_id,
+            outcome.evaluated_at,
+            outcome.content_hash,
+        )
+        mapping = self._map_provenance(
+            EvidenceKind.OUTCOME,
+            source_refs,
+            ref,
+            parent_ref=candidate_ref,
+        )
+        payload = dict(outcome.metadata)
+        payload.update(
+            {
+                "outcome_id": outcome.outcome_id,
+                "signal_id": outcome.signal_id,
+                "evaluation_as_of": outcome.evaluated_at.isoformat(),
+                "evaluation_due_at": outcome.evaluation_due_at.isoformat(),
+                "direction": outcome.direction,
+                "realized_return_pct": str(outcome.realized_return_pct),
+                "max_abs_move_pct": str(outcome.max_abs_move_pct),
+                "evaluation_version": outcome.evaluation_version,
+            }
+        )
+        metadata = self._metadata(
+            outcome.external_id,
+            outcome.evaluated_at,
+            outcome.content_hash,
+            outcome.instrument,
+            payload,
+        )
+        metadata.update(
+            {
+                "direction": outcome.direction,
+                "evaluation_version": outcome.evaluation_version,
+            }
+        )
+        source = _source_with_hash("whysignal:signal-outcome", outcome.content_hash, metadata)
+        if self._has_idempotent_entry(
+            ref,
+            metadata,
+            source,
+            source_refs,
+            parent_ref=candidate_ref,
+        ):
+            return ref
+        entry = self._provenance.track_entity(
+            entity_id=ref.entity_id,
+            source=source,
+            metadata=metadata,
+            entity_type=ref.kind.value,
+            activity_id=mapping.activity_id,
+            agent_id=mapping.agent_id,
+            parent_entity_id=mapping.parent_entity_id,
+            used_entities=list(mapping.used_entities),
+            activity_started_at_time=outcome.evaluation_due_at.isoformat(),
+            activity_ended_at_time=outcome.evaluated_at.isoformat(),
+        )
+        if entry is None:
+            raise RuntimeError(f"Semantica 未能持久化 Outcome：{ref.entity_id}")
+        return ref
+
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:
         """把 Semantica lineage 转为不泄漏上游类型的领域对象。"""
         raw_lineage: dict[str, Any] = self._provenance.get_lineage(ref.entity_id)
@@ -504,8 +585,11 @@ class SemanticaAdapter:
         graph = Graph()
         graph.parse(data=json.dumps(document), format="json-ld")
         for entry in entries:
-            if entry.entity_type == EvidenceKind.SIGNAL_CANDIDATE.value:
-                # Candidate 的每个 used 来源都是业务上明确的派生输入。
+            if entry.entity_type in {
+                EvidenceKind.SIGNAL_CANDIDATE.value,
+                EvidenceKind.OUTCOME.value,
+            }:
+                # Candidate 与 Outcome 的每个 used 来源都是业务上明确的派生输入。
                 continue
             entity = URIRef(f"{DEFAULT_BASE_URI}{entry.entity_id}")
             parent_id = entry.parent_entity_id
@@ -604,6 +688,16 @@ class SemanticaAdapter:
                 parent_entity_id=parent_ref.entity_id,
                 used_entities=source_ids,
             )
+        if kind is EvidenceKind.OUTCOME:
+            if parent_ref is None:
+                raise ValueError("Outcome 必须显式提供 Candidate 父实体")
+            outcome_digest = target_ref.entity_id.rsplit(":", 1)[-1]
+            return _ProvenanceMapping(
+                activity_id=f"whysignal:activity:outcome-evaluation:{outcome_digest}",
+                agent_id="whysignal:agent:evaluation-service",
+                parent_entity_id=parent_ref.entity_id,
+                used_entities=source_ids,
+            )
         raise ValueError(f"尚未支持的证据类型：{kind.value}")
 
     @staticmethod
@@ -668,6 +762,11 @@ class SemanticaAdapter:
             formula_version=formula_version,
             rule_version=rule_version,
             agent_decision=agent_decision,
+            metadata=(
+                cast(JsonObject, payload)
+                if ref.kind is EvidenceKind.OUTCOME
+                else {}
+            ),
         )
 
     @staticmethod
@@ -683,7 +782,10 @@ class SemanticaAdapter:
             str(activity_id) if activity_id and activity_id != "unknown" else None
         )
         relations: list[EvidenceRelation] = []
-        if entry.get("entity_type") == EvidenceKind.SIGNAL_CANDIDATE.value:
+        if entry.get("entity_type") in {
+            EvidenceKind.SIGNAL_CANDIDATE.value,
+            EvidenceKind.OUTCOME.value,
+        }:
             for used_id in used_ids:
                 relations.append(
                     EvidenceRelation(

@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 from hashlib import sha256
 from typing import Literal
@@ -21,6 +22,7 @@ class EvidenceKind(StrEnum):
     RULE_CONDITION = "RuleCondition"
     SIGNAL_CANDIDATE = "SignalCandidate"
     AGENT_DECISION = "AgentDecision"
+    OUTCOME = "Outcome"
 
 
 class EvidenceRelationType(StrEnum):
@@ -148,6 +150,46 @@ class EvidenceDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class EvidenceOutcome:
+    """评估窗口到期后，由候选与实际市场观察共同派生的事后结果。"""
+
+    external_id: str
+    outcome_id: str
+    signal_id: str
+    evaluated_at: datetime
+    evaluation_due_at: datetime
+    direction: Literal["UP", "DOWN", "FLAT"]
+    realized_return_pct: Decimal
+    max_abs_move_pct: Decimal
+    evaluation_version: str
+    content_hash: str
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        """收紧身份、embargo 时间和精确指标，避免把未到期结果写成证据。"""
+        _validate_evidence_fields(
+            self.external_id,
+            self.evaluated_at,
+            self.content_hash,
+            self.instrument,
+        )
+        _require_utc(self.evaluation_due_at, "evaluation_due_at")
+        if self.evaluated_at < self.evaluation_due_at:
+            raise ValueError("Outcome evaluated_at 不能早于 evaluation_due_at")
+        if not self.outcome_id.strip() or not self.signal_id.strip():
+            raise ValueError("Outcome signal_id 和 outcome_id 不能为空")
+        if self.evaluation_version != "outcome.v1":
+            raise ValueError("WhySignal v0.1 只支持 outcome.v1")
+        if self.direction not in {"UP", "DOWN", "FLAT"}:
+            raise ValueError("Outcome direction 必须是 UP、DOWN 或 FLAT")
+        if not self.realized_return_pct.is_finite() or not self.max_abs_move_pct.is_finite():
+            raise ValueError("Outcome 百分比必须是有限 Decimal")
+        if self.max_abs_move_pct < 0:
+            raise ValueError("Outcome max_abs_move_pct 不能为负数")
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceRef:
     """业务层可长期保存且与 Semantica 实现无关的证据引用。"""
 
@@ -175,6 +217,7 @@ class EvidenceLineageEntry:
     formula_version: str | None
     rule_version: str | None
     agent_decision: str | None
+    metadata: JsonObject = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,3 +293,9 @@ def _validate_evidence_fields(
     )
     if len(content_hash) != 64 or invalid_hash_character:
         raise ValueError("content_hash 必须是小写 SHA-256 十六进制字符串")
+
+
+def _require_utc(value: datetime, field_name: str) -> None:
+    """证据领域时间必须明确使用 UTC。"""
+    if value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
+        raise ValueError(f"{field_name} 必须使用 UTC")
