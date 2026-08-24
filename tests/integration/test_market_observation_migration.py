@@ -129,8 +129,8 @@ async def test_upgrade_from_published_0002_normalizes_endpoint_and_preserves_gap
     ).key
     assert duplicate.id == gap_id
     assert row_count == 1
-    assert revision == "20260824_0003"
-    assert "20260824_0003 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0004"
+    assert "20260824_0004 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -149,21 +149,15 @@ async def test_0003_fails_clearly_when_endpoint_normalization_would_merge_rows()
     )
     _run_alembic(database_url, "upgrade", "20260824_0002")
 
-    engine = create_async_engine(database_url)
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with session_factory() as session:
-            explicit_gap = await MarketObservationRepository(session).get_or_create(
-                source="OKX",
-                instrument="BTC-USDT-SWAP",
-                observed_at=observed_at,
-                kind="COLLECTION_GAP",
-                snapshot={"category": "STALE_DATA", "endpoint": "NOT_APPLICABLE"},
-            )
-            await session.commit()
-            assert explicit_gap.id != legacy_gap_id
-    finally:
-        await engine.dispose()
+    explicit_gap_id = uuid4()
+    await _insert_0002_explicit_gap(
+        database_url,
+        gap_id=explicit_gap_id,
+        observed_at=observed_at,
+        category="STALE_DATA",
+        endpoint="NOT_APPLICABLE",
+    )
+    assert explicit_gap_id != legacy_gap_id
 
     result = _run_alembic_result(database_url, "upgrade", "head")
 
@@ -206,7 +200,8 @@ async def test_upgrade_head_from_0001_adds_market_observation_key_and_numeric() 
                         "SELECT column_name, data_type "
                         "FROM information_schema.columns "
                         "WHERE table_name = 'market_observations' "
-                        "AND column_name IN ('idempotency_key', 'numeric_value')"
+                        "AND column_name IN "
+                        "('idempotency_key', 'numeric_value', 'collection_slot_at')"
                     )
                 )
             ).all()
@@ -214,14 +209,18 @@ async def test_upgrade_head_from_0001_adds_market_observation_key_and_numeric() 
     finally:
         await engine.dispose()
 
-    assert dict(columns) == {"idempotency_key": "character varying", "numeric_value": "numeric"}
-    assert revision == "20260824_0003"
-    assert "20260824_0003 (head)" in _alembic_current(database_url)
+    assert dict(columns) == {
+        "collection_slot_at": "timestamp with time zone",
+        "idempotency_key": "character varying",
+        "numeric_value": "numeric",
+    }
+    assert revision == "20260824_0004"
+    assert "20260824_0004 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
-async def test_fresh_upgrade_head_installs_0003_market_observation_structure() -> None:
-    """空库 upgrade head 必须依次执行冻结的 0002 与规范化 0003。"""
+async def test_fresh_upgrade_head_installs_current_market_observation_structure() -> None:
+    """空库 head 必须包含冻结 0002、规范化 0003 与不可空采集槽 0004。"""
     database_url = _test_database_url()
     await _reset_database(database_url)
     _run_alembic(database_url, "upgrade", "head")
@@ -242,13 +241,30 @@ async def test_fresh_upgrade_head_installs_0003_market_observation_structure() -
                     "WHERE table_name = 'market_observations' AND column_name = 'idempotency_key'"
                 )
             )
+            slot_column = await connection.scalar(
+                text(
+                    "SELECT is_nullable FROM information_schema.columns "
+                    "WHERE table_name = 'market_observations' "
+                    "AND column_name = 'collection_slot_at'"
+                )
+            )
+            slot_index = await connection.scalar(
+                text(
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE tablename = 'market_observations' "
+                    "AND indexname = "
+                    "'ix_market_observations_instrument_collection_slot'"
+                )
+            )
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0003"
+    assert revision == "20260824_0004"
     assert numeric_type == "numeric"
     assert key_column == "NO"
-    assert "20260824_0003 (head)" in _alembic_current(database_url)
+    assert slot_column == "NO"
+    assert slot_index == "ix_market_observations_instrument_collection_slot"
+    assert "20260824_0004 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -321,6 +337,9 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
     legacy_gap = records[legacy_gap_id]
     assert ordinary.numeric_value == Decimal("123.45")
     assert isinstance(ordinary.numeric_value, Decimal)
+    assert ordinary.collection_slot_at == ordinary_at
+    assert historical_gap.collection_slot_at == gap_at
+    assert legacy_gap.collection_slot_at == legacy_gap_at
     assert (
         ordinary.idempotency_key
         == build_market_observation_key(
@@ -355,7 +374,7 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
     assert same_gap.id == gap_id
     assert different_gap.id != gap_id
     assert new_observation.numeric_value == Decimal("100.000000000000000001")
-    assert "20260824_0003 (head)" in _alembic_current(database_url)
+    assert "20260824_0004 (head)" in _alembic_current(database_url)
 
 
 async def _insert_0001_history(
@@ -435,6 +454,45 @@ async def _insert_0001_gap_without_endpoint(
                     "id": gap_id,
                     "observed_at": observed_at,
                     "snapshot": json.dumps({"category": category, "reason": "local validation"}),
+                },
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _insert_0002_explicit_gap(
+    database_url: str,
+    *,
+    gap_id: UUID,
+    observed_at: datetime,
+    category: str,
+    endpoint: str,
+) -> None:
+    """按 0002 旧结构插入显式 endpoint gap，避免当前 ORM 引用未来迁移列。"""
+    snapshot = {"category": category, "endpoint": endpoint}
+    idempotency_key = build_market_observation_key(
+        source="OKX",
+        instrument="BTC-USDT-SWAP",
+        observed_at=observed_at,
+        kind="COLLECTION_GAP",
+        snapshot=snapshot,
+    ).key
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO market_observations "
+                    "(id, source, instrument, observed_at, kind, idempotency_key, "
+                    "numeric_value, unit, snapshot) VALUES "
+                    "(:id, 'OKX', 'BTC-USDT-SWAP', :observed_at, 'COLLECTION_GAP', "
+                    ":idempotency_key, NULL, NULL, CAST(:snapshot AS jsonb))"
+                ),
+                {
+                    "id": gap_id,
+                    "observed_at": observed_at,
+                    "idempotency_key": idempotency_key,
+                    "snapshot": json.dumps(snapshot),
                 },
             )
     finally:

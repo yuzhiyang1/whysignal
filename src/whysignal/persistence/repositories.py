@@ -10,22 +10,33 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from whysignal.evidence.models import JsonValue
+from whysignal.evidence.models import EvidenceRef, JsonValue
 from whysignal.persistence.market_observation_keys import (
     build_market_observation_key,
     normalize_gap_endpoint,
 )
 from whysignal.persistence.models import (
+    DerivedFeatureRecord,
+    EvidenceRefRecord,
     MarketObservationRecord,
     NotificationAttemptRecord,
     SignalRecord,
     UserFeedbackRecord,
 )
 from whysignal.signals.models import SignalCandidate, SignalStatus, SuccessfulNotification
+from whysignal.signals.state_machine import transition_signal
 
 
 class NotificationIdempotencyConflict(RuntimeError):
     """通知幂等键已绑定到不同的业务语义。"""
+
+
+class DerivedFeatureIdempotencyConflict(RuntimeError):
+    """派生指标唯一键已绑定到不同输入或结果。"""
+
+
+class EvidenceRefIdempotencyConflict(RuntimeError):
+    """同一信号实体引用已绑定到不同证据语义。"""
 
 
 class MarketObservationRepository:
@@ -34,6 +45,41 @@ class MarketObservationRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def list_window(
+        self,
+        *,
+        instrument: str,
+        window_start: datetime,
+        window_end: datetime,
+        as_of: datetime,
+    ) -> tuple[MarketObservationRecord, ...]:
+        """读取截至 as_of 且采集槽位于闭区间内的非缺口 observation。"""
+        _require_supported_instrument(instrument)
+        for field_name, value in (
+            ("window_start", window_start),
+            ("window_end", window_end),
+            ("as_of", as_of),
+        ):
+            _require_utc(value, field_name)
+        if window_end < window_start:
+            raise ValueError("window_end 不能早于 window_start")
+        rows = await self._session.scalars(
+            select(MarketObservationRecord)
+            .where(
+                MarketObservationRecord.instrument == instrument,
+                MarketObservationRecord.collection_slot_at >= window_start,
+                MarketObservationRecord.collection_slot_at <= window_end,
+                MarketObservationRecord.collection_slot_at <= as_of,
+                MarketObservationRecord.observed_at <= as_of,
+                MarketObservationRecord.kind != "COLLECTION_GAP",
+            )
+            .order_by(
+                MarketObservationRecord.collection_slot_at,
+                MarketObservationRecord.kind,
+            )
+        )
+        return tuple(rows)
+
     async def get_or_create(
         self,
         *,
@@ -41,6 +87,7 @@ class MarketObservationRepository:
         instrument: str,
         observed_at: datetime,
         kind: str,
+        collection_slot_at: datetime | None = None,
         numeric_value: Decimal | None = None,
         unit: str | None = None,
         snapshot: Mapping[str, JsonValue] | None = None,
@@ -48,6 +95,8 @@ class MarketObservationRepository:
         """原子写入行情；普通观察按窗口去重，gap 按类别和端点去重。"""
         _require_supported_instrument(instrument)
         _require_utc(observed_at, "observed_at")
+        effective_collection_slot = collection_slot_at or observed_at
+        _require_utc(effective_collection_slot, "collection_slot_at")
         requested_snapshot = dict(snapshot or {})
         if kind == "COLLECTION_GAP":
             requested_snapshot["endpoint"] = normalize_gap_endpoint(
@@ -57,6 +106,7 @@ class MarketObservationRepository:
             source=source,
             instrument=instrument,
             observed_at=observed_at,
+            collection_slot_at=effective_collection_slot,
             kind=kind,
             snapshot=requested_snapshot,
         )
@@ -69,6 +119,7 @@ class MarketObservationRepository:
                 source=source,
                 instrument=instrument,
                 observed_at=observed_at,
+                collection_slot_at=effective_collection_slot,
                 kind=kind,
                 idempotency_key=key_details.key,
                 numeric_value=numeric_value,
@@ -139,13 +190,23 @@ class SignalRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def get_or_create(self, candidate: SignalCandidate) -> SignalRecord:
+    async def get_or_create(
+        self,
+        candidate: SignalCandidate,
+        *,
+        idempotency_key: str | None = None,
+    ) -> SignalRecord:
         """以数据库唯一键原子写入，冲突时读取原记录。"""
-        idempotency_key = _signal_idempotency_key(candidate)
+        effective_idempotency_key = idempotency_key or _signal_idempotency_key(candidate)
+        if len(effective_idempotency_key) != 64 or any(
+            character not in "0123456789abcdef"
+            for character in effective_idempotency_key
+        ):
+            raise ValueError("signal idempotency_key 必须是小写 SHA-256")
         statement = (
             insert(SignalRecord)
             .values(
-                idempotency_key=idempotency_key,
+                idempotency_key=effective_idempotency_key,
                 instrument=candidate.instrument,
                 rule_version=candidate.rule_version,
                 window_start=candidate.window_start,
@@ -171,6 +232,141 @@ class SignalRepository:
         )
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("信号幂等冲突后未找到原记录")
+        return existing
+
+    async def lock_for_update(self, signal_id: UUID) -> SignalRecord:
+        """以行锁串行化同一候选的调查，防止模型与证据重复执行。"""
+        signal = await self._session.scalar(
+            select(SignalRecord)
+            .where(SignalRecord.id == signal_id)
+            .with_for_update()
+        )
+        if signal is None:
+            raise KeyError(f"信号不存在：{signal_id}")
+        return signal
+
+    async def transition_status(
+        self,
+        signal: SignalRecord,
+        target: SignalStatus,
+        *,
+        snapshot: Mapping[str, JsonValue] | None = None,
+    ) -> SignalRecord:
+        """只经领域状态机推进状态，并可原子替换完整调查快照。"""
+        current = SignalStatus(signal.status)
+        signal.status = transition_signal(current, target)
+        if snapshot is not None:
+            signal.snapshot = dict(snapshot)
+        await self._session.flush()
+        return signal
+
+
+class DerivedFeatureRepository:
+    """按公式版本和窗口幂等保存特征集及规则候选快照。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(
+        self,
+        *,
+        instrument: str,
+        feature_type: str,
+        formula_version: str,
+        window_start: datetime,
+        window_end: datetime,
+        numeric_value: float,
+        unit: str | None,
+        input_hash: str,
+        snapshot: Mapping[str, JsonValue],
+    ) -> DerivedFeatureRecord:
+        """插入稳定派生对象；唯一键重试必须与原业务语义完全一致。"""
+        _require_supported_instrument(instrument)
+        _require_utc(window_start, "window_start")
+        _require_utc(window_end, "window_end")
+        requested_snapshot = dict(snapshot)
+        statement = (
+            insert(DerivedFeatureRecord)
+            .values(
+                instrument=instrument,
+                feature_type=feature_type,
+                formula_version=formula_version,
+                window_start=window_start,
+                window_end=window_end,
+                numeric_value=numeric_value,
+                unit=unit,
+                input_hash=input_hash,
+                snapshot=requested_snapshot,
+            )
+            .on_conflict_do_nothing()
+            .returning(DerivedFeatureRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+        existing = await self._session.scalar(
+            select(DerivedFeatureRecord).where(
+                DerivedFeatureRecord.instrument == instrument,
+                DerivedFeatureRecord.feature_type == feature_type,
+                DerivedFeatureRecord.formula_version == formula_version,
+                DerivedFeatureRecord.window_start == window_start,
+            )
+        )
+        if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
+            raise RuntimeError("派生指标幂等冲突后未找到原记录")
+        matches = (
+            existing.window_end == window_end
+            and existing.numeric_value == numeric_value
+            and existing.unit == unit
+            and existing.input_hash == input_hash
+            and existing.snapshot == requested_snapshot
+        )
+        if not matches:
+            raise DerivedFeatureIdempotencyConflict(
+                f"派生指标 {feature_type} 的既有窗口内容与重试不一致"
+            )
+        return existing
+
+
+class EvidenceRefRepository:
+    """把 EvidencePort 稳定引用幂等关联到信号。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(self, signal_id: UUID, ref: EvidenceRef) -> EvidenceRefRecord:
+        """保存领域 EvidenceRef，冲突时拒绝同实体 ID 的语义漂移。"""
+        statement = (
+            insert(EvidenceRefRecord)
+            .values(
+                signal_id=signal_id,
+                entity_id=ref.entity_id,
+                evidence_kind=ref.kind.value,
+                occurred_at=ref.occurred_at,
+                content_hash=ref.content_hash,
+            )
+            .on_conflict_do_nothing()
+            .returning(EvidenceRefRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+        existing = await self._session.scalar(
+            select(EvidenceRefRecord).where(
+                EvidenceRefRecord.signal_id == signal_id,
+                EvidenceRefRecord.entity_id == ref.entity_id,
+            )
+        )
+        if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
+            raise RuntimeError("证据引用幂等冲突后未找到原记录")
+        if (
+            existing.evidence_kind != ref.kind.value
+            or existing.occurred_at != ref.occurred_at
+            or existing.content_hash != ref.content_hash
+        ):
+            raise EvidenceRefIdempotencyConflict(
+                f"EvidenceRef {ref.entity_id} 的既有语义与重试不一致"
+            )
         return existing
 
 
@@ -266,11 +462,14 @@ class NotificationRepository:
 
 def _signal_idempotency_key(candidate: SignalCandidate) -> str:
     """从稳定业务唯一键生成固定长度幂等键。"""
+    window_start_utc = (
+        candidate.window_start.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    )
     raw_key = "|".join(
         (
             candidate.instrument,
             candidate.rule_version,
-            candidate.window_start.isoformat(),
+            window_start_utc,
         )
     )
     return sha256(raw_key.encode("utf-8")).hexdigest()

@@ -30,6 +30,11 @@ class MarketObservationRecord(Base):
     __tablename__ = "market_observations"
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_market_observation_idempotency_key"),
+        Index(
+            "ix_market_observations_instrument_collection_slot",
+            "instrument",
+            "collection_slot_at",
+        ),
         CheckConstraint(
             "instrument = 'BTC-USDT-SWAP'",
             name="ck_market_observations_supported_instrument",
@@ -42,6 +47,9 @@ class MarketObservationRecord(Base):
     source: Mapped[str] = mapped_column(String(64), nullable=False)
     instrument: Mapped[str] = mapped_column(String(32), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    collection_slot_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
     numeric_value: Mapped[Decimal | None] = mapped_column(Numeric(asdecimal=True))

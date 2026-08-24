@@ -30,6 +30,7 @@ async def test_collect_persists_complete_snapshot_idempotently() -> None:
         ("FUNDING_RATE", Decimal("0.00010000")),
     ]
     assert all(item["source"] == "OKX" for item in writer.writes)
+    assert all(item["collection_slot_at"] == AS_OF for item in writer.writes)
 
 
 @pytest.mark.asyncio

@@ -87,6 +87,9 @@ class MarketCollector:
     async def _persist_snapshot(self, snapshot: MarketSnapshot) -> None:
         """仅在四项均存在且同周期新鲜时，才将它们分别以稳定 kind 幂等入库。"""
         price, volume_24h, open_interest, funding_rate = _required_values(snapshot)
+        collection_slot_at = snapshot.collection_slot_at
+        if collection_slot_at is None:  # pragma: no cover - collect 已显式绑定周期槽
+            raise RuntimeError("完整市场快照缺少 collection_slot_at")
         observations = (
             ("PRICE", price, "USDT", snapshot.price_observed_at),
             ("VOLUME_24H", volume_24h, "CONTRACT", snapshot.price_observed_at),
@@ -98,6 +101,7 @@ class MarketCollector:
                 source="OKX",
                 instrument=snapshot.instrument,
                 observed_at=observed_at,
+                collection_slot_at=collection_slot_at,
                 kind=kind,
                 numeric_value=value,
                 unit=unit,

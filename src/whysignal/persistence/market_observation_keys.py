@@ -35,9 +35,11 @@ def build_market_observation_key(
     observed_at: datetime,
     kind: str,
     snapshot: Mapping[str, object],
+    collection_slot_at: datetime | None = None,
 ) -> MarketObservationKeyDetails:
-    """生成稳定 SHA-256 键；category 必填，缺 endpoint 使用稳定不适用占位符。"""
-    parts = [source, instrument, observed_at.isoformat(), kind]
+    """按采集槽生成稳定键；旧调用缺槽时兼容使用 observed_at。"""
+    effective_slot = collection_slot_at or observed_at
+    parts = [source, instrument, effective_slot.isoformat(), kind]
     missing_gap_fields: list[str] = []
     if kind == "COLLECTION_GAP":
         category = snapshot.get("category")

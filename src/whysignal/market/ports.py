@@ -26,6 +26,7 @@ class MarketObservationWriter(Protocol):
         instrument: str,
         observed_at: datetime,
         kind: str,
+        collection_slot_at: datetime | None = None,
         numeric_value: Decimal | None = None,
         unit: str | None = None,
         snapshot: Mapping[str, JsonValue] | None = None,
