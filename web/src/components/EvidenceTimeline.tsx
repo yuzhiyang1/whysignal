@@ -1,0 +1,53 @@
+import type { SignalEvidenceResponse } from '../api/client'
+
+const kindLabels: Record<SignalEvidenceResponse['references'][number]['kind'], string> = {
+  Observation: '原始观测',
+  DerivedFeature: '派生特征',
+  RuleCondition: '规则条件',
+  SignalCandidate: '信号候选',
+  AgentDecision: 'Agent decision',
+}
+
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  timeZone: 'Asia/Shanghai',
+})
+
+export default function EvidenceTimeline({
+  evidence,
+  ruleVersion,
+}: {
+  evidence: SignalEvidenceResponse
+  ruleVersion: string
+}) {
+  const ordered = [...evidence.references].sort(
+    // 后端不承诺 references 的顺序，界面固定按真实观察时间组织调查过程。
+    (left, right) => new Date(left.occurred_at).getTime() - new Date(right.occurred_at).getTime(),
+  )
+
+  return (
+    <section className="evidence-panel" aria-label="证据时间线">
+      <div className="evidence-panel__header">
+        <h2>证据时间线</h2>
+        <span className="integrity-badge">✓ 完整性校验通过 · {evidence.integrity.checked_entries} 条</span>
+      </div>
+      <p className="contract-note">
+        规则版本：{ruleVersion} · 派生公式版本：API 未公开
+      </p>
+      <ol className="evidence-timeline">
+        {ordered.map((reference) => (
+          <li key={reference.entity_id}>
+            <div className="evidence-timeline__marker" aria-hidden="true" />
+            <div>
+              <p className="evidence-timeline__kind">来源：{kindLabels[reference.kind]}</p>
+              <time dateTime={reference.occurred_at}>{dateFormatter.format(new Date(reference.occurred_at))}</time>
+              <code title={reference.entity_id}>{reference.entity_id}</code>
+              <p className="hash">SHA-256 {reference.content_hash.slice(0, 12)}…</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
+  )
+}
