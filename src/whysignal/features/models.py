@@ -6,6 +6,9 @@ from decimal import Decimal
 
 from whysignal.market.models import SUPPORTED_INSTRUMENT, MarketSnapshot
 
+FEATURE_FORMULA_VERSION = "features.v1"
+"""v0.1 唯一允许进入候选规则的版本化指标公式。"""
+
 
 @dataclass(frozen=True, slots=True)
 class FeatureWindow:
@@ -35,10 +38,13 @@ class FeatureResult:
     window_start: datetime
     window_end: datetime
     latest_observed_at: datetime
+    latest_snapshot_oldest_component_at: datetime
+    latest_snapshot_latest_component_at: datetime
     oi_change_pct: Decimal
     price_change_pct: Decimal
     negative_funding_count: int
     funding_sample_count: int
+    trailing_negative_funding_count: int
     realized_range_pct: Decimal
 
     def __post_init__(self) -> None:
@@ -49,10 +55,18 @@ class FeatureResult:
             ("window_start", self.window_start),
             ("window_end", self.window_end),
             ("latest_observed_at", self.latest_observed_at),
+            ("latest_snapshot_oldest_component_at", self.latest_snapshot_oldest_component_at),
+            ("latest_snapshot_latest_component_at", self.latest_snapshot_latest_component_at),
         ):
             _require_utc(value, field_name)
         if self.window_end <= self.window_start:
             raise ValueError("window_end 必须晚于 window_start")
+        if self.latest_snapshot_oldest_component_at > self.latest_snapshot_latest_component_at:
+            raise ValueError("最新快照最早组件时间不能晚于最晚组件时间")
+        if self.latest_observed_at != self.latest_snapshot_latest_component_at:
+            raise ValueError("latest_observed_at 必须等于最新快照最晚组件时间")
+        if not 0 <= self.trailing_negative_funding_count <= self.funding_sample_count:
+            raise ValueError("trailing_negative_funding_count 超出样本范围")
 
 
 # 保留直观别名，避免规则层暴露引擎内部命名。

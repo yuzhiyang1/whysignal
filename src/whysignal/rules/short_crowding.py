@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from hashlib import sha256
 
-from whysignal.features.models import FeatureResult
+from whysignal.features.models import FEATURE_FORMULA_VERSION, FeatureResult
 from whysignal.market.models import SUPPORTED_INSTRUMENT
 from whysignal.rules.models import (
     CandidateObservation,
@@ -28,7 +28,10 @@ class ShortCrowdingRule:
         """输出四项可审计条件；只有同时通过才形成非预测性的候选观察事件。"""
         _require_utc(as_of, "as_of")
         _validate_feature_input(features, as_of, self._config)
-        staleness_seconds = _staleness_seconds(as_of, features.latest_observed_at)
+        staleness_seconds = _staleness_seconds(
+            as_of,
+            features.latest_snapshot_oldest_component_at,
+        )
         conditions = (
             RuleCondition(
                 name="oi_change_pct",
@@ -38,14 +41,13 @@ class ShortCrowdingRule:
             ),
             RuleCondition(
                 name="negative_funding",
-                actual=f"{features.negative_funding_count}/{features.funding_sample_count}",
-                threshold=(
-                    f">={self._config.required_negative_funding_samples} 且全部为负"
+                actual=(
+                    f"{features.trailing_negative_funding_count}/{features.funding_sample_count}"
                 ),
+                threshold=f">={self._config.required_negative_funding_samples} 个末尾连续负样本",
                 passed=(
-                    features.negative_funding_count
+                    features.trailing_negative_funding_count
                     >= self._config.required_negative_funding_samples
-                    and features.negative_funding_count == features.funding_sample_count
                 ),
             ),
             RuleCondition(
@@ -103,10 +105,12 @@ def _validate_feature_input(
     """阻止伪造、未来、非有限或配置窗口不匹配的派生指标进入规则判断。"""
     if features.instrument != SUPPORTED_INSTRUMENT:
         raise ValueError("WhySignal v0.1 只支持 BTC-USDT-SWAP")
+    if features.formula_version != FEATURE_FORMULA_VERSION:
+        raise ValueError("WhySignal v0.1 只支持 features.v1")
     expected_window = timedelta(minutes=config.window_minutes)
     if features.window_end - features.window_start != expected_window:
         raise ValueError("特征窗口长度与规则配置不一致")
-    if features.latest_observed_at > as_of:
+    if features.latest_snapshot_latest_component_at > as_of:
         raise ValueError("特征包含晚于 as_of 的未来数据")
     if features.funding_sample_count <= 0:
         raise ValueError("特征必须包含资金费率样本")

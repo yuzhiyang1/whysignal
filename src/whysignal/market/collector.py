@@ -1,6 +1,7 @@
 """完整性优先的 OKX 行情采集与 observation 持久化编排。"""
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -58,6 +59,8 @@ class MarketCollector:
         _require_utc(cycle_started_at, "as_of")
         try:
             snapshot = await self._data_port.fetch_snapshot(SUPPORTED_INSTRUMENT, cycle_started_at)
+            # 端点时间戳可能有毫秒级抖动；采集周期才是后续窗口完整性使用的稳定 slot。
+            snapshot = replace(snapshot, collection_slot_at=cycle_started_at)
             validation_completed_at = self._clock()
             _require_utc(validation_completed_at, "validation_completed_at")
             _validate_snapshot(

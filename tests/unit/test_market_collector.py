@@ -22,7 +22,7 @@ async def test_collect_persists_complete_snapshot_idempotently() -> None:
 
     result = await collector.collect(AS_OF)
 
-    assert result == _snapshot()
+    assert result == replace(_snapshot(), collection_slot_at=AS_OF)
     assert [(item["kind"], item["numeric_value"]) for item in writer.writes] == [
         ("PRICE", Decimal("64234.5")),
         ("VOLUME_24H", Decimal("123456.789")),
@@ -52,7 +52,8 @@ async def test_collect_accepts_response_timestamp_between_cycle_start_and_comple
 
     result = await collector.collect(cycle_started_at)
 
-    assert result == response_during_request
+    assert result == replace(response_during_request, collection_slot_at=cycle_started_at)
+    assert result.timestamps() == response_during_request.timestamps()
     assert [item["kind"] for item in writer.writes] == [
         "PRICE",
         "VOLUME_24H",

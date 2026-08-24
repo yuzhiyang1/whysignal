@@ -48,6 +48,7 @@ class MarketSnapshot:
     price_observed_at: datetime
     open_interest_observed_at: datetime
     funding_observed_at: datetime
+    collection_slot_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """拒绝非唯一标的和非 UTC 时间，避免后续新鲜度计算失真。"""
@@ -59,6 +60,8 @@ class MarketSnapshot:
             ("funding_observed_at", self.funding_observed_at),
         ):
             _require_utc(value, field_name)
+        if self.collection_slot_at is not None:
+            _require_utc(self.collection_slot_at, "collection_slot_at")
 
     def missing_fields(self) -> tuple[str, ...]:
         """返回不完整指标名；采集器必须失败关闭，不能补用旧值。"""

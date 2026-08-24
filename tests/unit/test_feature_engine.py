@@ -1,6 +1,7 @@
 """版本化指标引擎的可重复计算与失败关闭测试。"""
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -20,8 +21,8 @@ def test_calculate_returns_quantized_versioned_metrics_from_complete_utc_snapsho
     assert result.formula_version == "features.v1"
     assert result.oi_change_pct == Decimal("3.3333")
     assert result.price_change_pct == Decimal("0.7500")
-    assert result.negative_funding_count == 3
-    assert result.funding_sample_count == 3
+    assert result.negative_funding_count == 7
+    assert result.funding_sample_count == 7
     assert result.realized_range_pct == Decimal("1.5000")
     assert result.window_start == AS_OF - timedelta(minutes=30)
     assert result.window_end == AS_OF
@@ -59,13 +60,8 @@ def test_calculate_returns_quantized_versioned_metrics_from_complete_utc_snapsho
                 window.window_start,
                 window.window_end,
                 (
-                    _snapshot(
-                        window.window_start,
-                        price="100",
-                        open_interest="0",
-                        funding_rate="-0.001",
-                    ),
-                    window.snapshots[-1],
+                    replace(window.snapshots[0], open_interest=Decimal("0")),
+                    *window.snapshots[1:],
                 ),
             ),
             "ZERO_DENOMINATOR",
@@ -75,13 +71,8 @@ def test_calculate_returns_quantized_versioned_metrics_from_complete_utc_snapsho
                 window.window_start,
                 window.window_end,
                 (
-                    _snapshot(
-                        window.window_start,
-                        price="NaN",
-                        open_interest="300",
-                        funding_rate="-0.001",
-                    ),
-                    window.snapshots[-1],
+                    replace(window.snapshots[0], price=Decimal("NaN")),
+                    *window.snapshots[1:],
                 ),
             ),
             "NON_FINITE_DECIMAL",
@@ -91,13 +82,8 @@ def test_calculate_returns_quantized_versioned_metrics_from_complete_utc_snapsho
                 window.window_start,
                 window.window_end,
                 (
-                    _snapshot(
-                        window.window_start,
-                        price="Infinity",
-                        open_interest="300",
-                        funding_rate="-0.001",
-                    ),
-                    window.snapshots[-1],
+                    replace(window.snapshots[0], price=Decimal("Infinity")),
+                    *window.snapshots[1:],
                 ),
             ),
             "NON_FINITE_DECIMAL",
@@ -116,17 +102,8 @@ def test_calculate_fails_closed_for_insufficient_future_zero_or_non_finite_input
 def test_calculate_rejects_gap_snapshot_instead_of_using_partial_metric_history() -> None:
     """任何一个资金费率缺失都代表窗口存在缺口，不能用剩余指标产生特征。"""
     start = AS_OF - timedelta(minutes=30)
-    incomplete = MarketSnapshot(
-        instrument="BTC-USDT-SWAP",
-        price=Decimal("100"),
-        volume_24h=Decimal("1000"),
-        open_interest=Decimal("300"),
-        funding_rate=None,
-        price_observed_at=start,
-        open_interest_observed_at=start,
-        funding_observed_at=start,
-    )
-    window = FeatureWindow(start, AS_OF, (incomplete, _window().snapshots[-1]))
+    snapshots = _window().snapshots
+    window = FeatureWindow(start, AS_OF, (replace(snapshots[0], funding_rate=None), *snapshots[1:]))
 
     with pytest.raises(FeatureCalculationError, match="MISSING_DATA"):
         FeatureEngine().calculate(window, AS_OF)
@@ -135,22 +112,66 @@ def test_calculate_rejects_gap_snapshot_instead_of_using_partial_metric_history(
 def test_calculate_realized_range_uses_window_minimum_not_only_first_price() -> None:
     """区间最低价晚于窗口起点出现时，仍必须按 max_price - min_price 计算。"""
     start = AS_OF - timedelta(minutes=30)
+    snapshots = _window().snapshots
+    prices = ("100", "100", "100", "99", "100", "100", "101")
     window = FeatureWindow(
         window_start=start,
         window_end=AS_OF,
-        snapshots=(
-            _snapshot(start, price="100", open_interest="300", funding_rate="-0.001"),
-            _snapshot(
-                start + timedelta(minutes=15),
-                price="99",
-                open_interest="305",
-                funding_rate="-0.002",
-            ),
-            _snapshot(AS_OF, price="101", open_interest="310", funding_rate="-0.003"),
+        snapshots=tuple(
+            replace(snapshot, price=Decimal(price)) for snapshot, price in zip(snapshots, prices)
         ),
     )
 
     assert FeatureEngine().calculate(window, AS_OF).realized_range_pct == Decimal("2.0000")
+
+
+def test_calculate_rejects_window_missing_explicit_five_minute_collection_slots() -> None:
+    """首尾齐全仍不足以证明窗口完整；每个五分钟 collection slot 都必须存在。"""
+    incomplete_window = FeatureWindow(
+        AS_OF - timedelta(minutes=30),
+        AS_OF,
+        _window().snapshots[::3],
+    )
+    with pytest.raises(FeatureCalculationError, match="WINDOW_SLOT_GAP"):
+        FeatureEngine().calculate(incomplete_window, AS_OF)
+
+
+def test_calculate_rejects_duplicate_collection_slot_even_when_snapshot_count_matches() -> None:
+    """重复槽不能伪装为完整窗口；每个预期 collection slot 只能有一条快照。"""
+    snapshots = _window().snapshots
+    duplicated = replace(snapshots[1], collection_slot_at=snapshots[0].collection_slot_at)
+    duplicate_window = (snapshots[0], duplicated, *snapshots[2:])
+    window = FeatureWindow(AS_OF - timedelta(minutes=30), AS_OF, duplicate_window)
+
+    with pytest.raises(FeatureCalculationError, match="WINDOW_SLOT_DUPLICATE"):
+        FeatureEngine().calculate(window, AS_OF)
+
+
+def test_calculate_uses_collection_slot_despite_component_timestamp_jitter() -> None:
+    """端点毫秒抖动不应破坏五分钟槽完整性，但必须保留其最早和最晚组件时间。"""
+    snapshots = _window().snapshots
+    latest = replace(
+        snapshots[-1],
+        price_observed_at=AS_OF - timedelta(seconds=2),
+        open_interest_observed_at=AS_OF - timedelta(seconds=1),
+    )
+    result = FeatureEngine().calculate(
+        FeatureWindow(AS_OF - timedelta(minutes=30), AS_OF, (*snapshots[:-1], latest)),
+        AS_OF,
+    )
+
+    assert result.latest_snapshot_oldest_component_at == AS_OF - timedelta(seconds=2)
+    assert result.latest_snapshot_latest_component_at == AS_OF
+
+
+def test_calculate_sorts_a_copy_without_mutating_original_snapshot_tuple() -> None:
+    """乱序输入可按 collection slot 计算，但纯函数不得重排调用方持有的元组。"""
+    original = tuple(reversed(_window().snapshots))
+    window = FeatureWindow(AS_OF - timedelta(minutes=30), AS_OF, original)
+
+    assert FeatureEngine().calculate(window, AS_OF).oi_change_pct == Decimal("3.3333")
+    assert window.snapshots is original
+    assert window.snapshots == original
 
 
 def _window() -> FeatureWindow:
@@ -162,10 +183,34 @@ def _window() -> FeatureWindow:
         snapshots=(
             _snapshot(start, price="100", open_interest="300", funding_rate="-0.001"),
             _snapshot(
+                start + timedelta(minutes=5),
+                price="100.75",
+                open_interest="302",
+                funding_rate="-0.001",
+            ),
+            _snapshot(
+                start + timedelta(minutes=10),
+                price="101.25",
+                open_interest="304",
+                funding_rate="-0.001",
+            ),
+            _snapshot(
                 start + timedelta(minutes=15),
                 price="101.5",
                 open_interest="306",
                 funding_rate="-0.002",
+            ),
+            _snapshot(
+                start + timedelta(minutes=20),
+                price="101.0",
+                open_interest="307",
+                funding_rate="-0.002",
+            ),
+            _snapshot(
+                start + timedelta(minutes=25),
+                price="100.8",
+                open_interest="309",
+                funding_rate="-0.003",
             ),
             _snapshot(AS_OF, price="100.75", open_interest="310", funding_rate="-0.003"),
         ),
@@ -189,4 +234,5 @@ def _snapshot(
         price_observed_at=observed_at,
         open_interest_observed_at=observed_at,
         funding_observed_at=observed_at,
+        collection_slot_at=observed_at,
     )

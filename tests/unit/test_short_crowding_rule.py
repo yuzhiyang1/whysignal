@@ -1,7 +1,8 @@
 """空头拥挤候选规则的边界、可解释性与幂等测试。"""
 
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from whysignal.features.engine import FeatureEngine
 from whysignal.features.models import FeatureWindow
 from whysignal.market.models import MarketSnapshot
-from whysignal.rules.models import ShortCrowdingConfig
+from whysignal.rules.models import RuleCondition, ShortCrowdingConfig
 from whysignal.rules.short_crowding import ShortCrowdingRule
 
 AS_OF = datetime(2026, 8, 24, 10, 30, tzinfo=UTC)
@@ -33,7 +34,7 @@ def test_rule_emits_candidate_only_when_four_auditable_conditions_all_pass() -> 
     ]
     assert actual_conditions == [
         ("oi_change_pct", Decimal("3.0000"), Decimal("3.0"), True),
-        ("negative_funding", "3/3", ">=3 且全部为负", True),
+        ("negative_funding", "7/7", ">=3 个末尾连续负样本", True),
         ("price_change_pct", Decimal("1.0000"), Decimal("1.0"), True),
         ("staleness_seconds", Decimal("0"), Decimal("420"), True),
     ]
@@ -81,6 +82,97 @@ def test_rule_is_deterministic_for_same_feature_config_and_as_of() -> None:
     assert rule.evaluate(features, AS_OF) == rule.evaluate(features, AS_OF)
 
 
+def test_rule_accepts_three_trailing_negative_samples_after_earlier_positive_samples() -> None:
+    """资金费率只要求末尾连续为负；较早正值不能错误压制当前连续状态。"""
+    features = FeatureEngine().calculate(
+        _window_with_funding(
+            ("0.001", "0.001", "0.001", "0.001", "-0.001", "-0.001", "-0.001")
+        ),
+        AS_OF,
+    )
+
+    result = ShortCrowdingRule(_config()).evaluate(features, AS_OF)
+
+    assert result.matched is True
+    assert result.conditions[1] == RuleCondition(
+        "negative_funding", "3/7", ">=3 个末尾连续负样本", True
+    )
+
+
+def test_rule_rejects_when_positive_funding_breaks_trailing_run_before_required_count() -> None:
+    """无序负样本总数再多，末尾连续负样本不足阈值时仍必须失败关闭。"""
+    features = FeatureEngine().calculate(
+        _window_with_funding(
+            ("-0.001", "-0.001", "-0.001", "-0.001", "0", "-0.001", "-0.001")
+        ),
+        AS_OF,
+    )
+
+    result = ShortCrowdingRule(_config()).evaluate(features, AS_OF)
+
+    assert result.matched is False
+    assert result.conditions[1] == RuleCondition(
+        "negative_funding", "2/7", ">=3 个末尾连续负样本", False
+    )
+
+
+def test_rule_uses_oldest_latest_snapshot_component_for_staleness() -> None:
+    """最新快照中 price 已陈旧 600 秒时，其他端点当前也不能掩盖该事实。"""
+    snapshots = _window().snapshots
+    stale_price = replace(snapshots[-1], price_observed_at=AS_OF - timedelta(seconds=600))
+    features = FeatureEngine().calculate(
+        FeatureWindow(AS_OF - timedelta(minutes=30), AS_OF, (*snapshots[:-1], stale_price)),
+        AS_OF,
+    )
+
+    result = ShortCrowdingRule(_config()).evaluate(features, AS_OF)
+
+    assert result.matched is False
+    assert result.conditions[3] == RuleCondition(
+        "staleness_seconds", Decimal("600"), Decimal("420"), False
+    )
+
+
+def test_feature_engine_rejects_unknown_formula_version() -> None:
+    """v0.1 不能静默计算未登记公式版本，避免候选无法解释其公式语义。"""
+    with pytest.raises(ValueError, match="features.v1"):
+        FeatureEngine("features.v2")
+
+
+def test_rule_rejects_forged_unknown_feature_version() -> None:
+    """规则只能消费已支持的 features.v1，不能接受伪造的未知派生指标。"""
+    features = replace(FeatureEngine().calculate(_window(), AS_OF), formula_version="features.v2")
+
+    with pytest.raises(ValueError, match="features.v1"):
+        ShortCrowdingRule(_config()).evaluate(features, AS_OF)
+
+
+def test_rule_uses_same_idempotency_key_for_equivalent_zero_offset_utc_start() -> None:
+    """等价 UTC 表示必须规范为同一 Z 起点，避免候选唯一键随 tzinfo 名称漂移。"""
+    features = FeatureEngine().calculate(_window(), AS_OF)
+    equivalent_start = features.window_start.replace(tzinfo=timezone(timedelta(0), "UTC+00"))
+    equivalent_features = replace(features, window_start=equivalent_start)
+    rule = ShortCrowdingRule(_config())
+
+    assert rule.evaluate(features, AS_OF).idempotency_key == rule.evaluate(
+        equivalent_features,
+        AS_OF,
+    ).idempotency_key
+
+
+def test_rule_accepts_negative_price_change_without_recasting_it_as_price_rally() -> None:
+    """价格下跌满足“未同步大涨”条件，必须保留其负百分比实际值。"""
+    result = ShortCrowdingRule(_config()).evaluate(
+        FeatureEngine().calculate(_window_with(latest_price="99"), AS_OF),
+        AS_OF,
+    )
+
+    assert result.matched is True
+    assert result.conditions[2] == RuleCondition(
+        "price_change_pct", Decimal("-1.0000"), Decimal("1.0"), True
+    )
+
+
 def _config() -> ShortCrowdingConfig:
     """构造 v0.1 唯一规则的未验证演示配置。"""
     return ShortCrowdingConfig(
@@ -103,10 +195,34 @@ def _window() -> FeatureWindow:
         snapshots=(
             _snapshot(start, price="100", open_interest="100", funding_rate="-0.001"),
             _snapshot(
+                start + timedelta(minutes=5),
+                price="100.2",
+                open_interest="100.5",
+                funding_rate="-0.001",
+            ),
+            _snapshot(
+                start + timedelta(minutes=10),
+                price="100.3",
+                open_interest="101",
+                funding_rate="-0.001",
+            ),
+            _snapshot(
                 start + timedelta(minutes=15),
                 price="100.5",
                 open_interest="102",
                 funding_rate="-0.002",
+            ),
+            _snapshot(
+                start + timedelta(minutes=20),
+                price="100.7",
+                open_interest="102.5",
+                funding_rate="-0.002",
+            ),
+            _snapshot(
+                start + timedelta(minutes=25),
+                price="100.8",
+                open_interest="102.8",
+                funding_rate="-0.003",
             ),
             _snapshot(AS_OF, price="101", open_interest="103", funding_rate="-0.003"),
         ),
@@ -124,10 +240,34 @@ def _window_with(
         snapshots=(
             _snapshot(start, price="100", open_interest="100", funding_rate="-0.001"),
             _snapshot(
+                start + timedelta(minutes=5),
+                price="100.2",
+                open_interest="100.5",
+                funding_rate="-0.001",
+            ),
+            _snapshot(
+                start + timedelta(minutes=10),
+                price="100.3",
+                open_interest="101",
+                funding_rate="-0.001",
+            ),
+            _snapshot(
                 start + timedelta(minutes=15),
                 price="100.5",
                 open_interest="102",
                 funding_rate="-0.002",
+            ),
+            _snapshot(
+                start + timedelta(minutes=20),
+                price="100.7",
+                open_interest="102.5",
+                funding_rate="-0.002",
+            ),
+            _snapshot(
+                start + timedelta(minutes=25),
+                price="100.8",
+                open_interest="102.8",
+                funding_rate="-0.003",
             ),
             _snapshot(
                 AS_OF,
@@ -135,6 +275,19 @@ def _window_with(
                 open_interest="103",
                 funding_rate=latest_funding_rate,
             ),
+        ),
+    )
+
+
+def _window_with_funding(funding_rates: tuple[str, ...]) -> FeatureWindow:
+    """构造完整五分钟槽窗口，以验证资金费率的末尾连续语义。"""
+    snapshots = _window().snapshots
+    return FeatureWindow(
+        AS_OF - timedelta(minutes=30),
+        AS_OF,
+        tuple(
+            replace(snapshot, funding_rate=Decimal(funding_rate))
+            for snapshot, funding_rate in zip(snapshots, funding_rates)
         ),
     )
 
@@ -156,4 +309,5 @@ def _snapshot(
         price_observed_at=observed_at,
         open_interest_observed_at=observed_at,
         funding_observed_at=observed_at,
+        collection_slot_at=observed_at,
     )
