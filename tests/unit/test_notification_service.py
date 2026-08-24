@@ -474,6 +474,67 @@ class TimeoutWebhook:
         )
 
 
+@pytest.mark.parametrize(
+    "response_body",
+    (
+        b'{"code":',
+        b"{}",
+        b'{"success":true}',
+    ),
+    ids=("truncated-json", "missing-business-status", "schema-drift"),
+)
+@pytest.mark.asyncio
+async def test_ambiguous_feishu_2xx_becomes_unknown_and_is_never_retried(
+    session_factory: async_sessionmaker[AsyncSession],
+    response_body: bytes,
+) -> None:
+    """无法明确判断业务结果的 2xx 只能隔离为 UNKNOWN，绝不能重复外发。"""
+    signal_id = await _seed_notified_signal(session_factory)
+    calls = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        """返回 JSON 截断、缺状态或漂移 schema，模拟不确定渠道回执。"""
+        nonlocal calls
+        del request
+        calls += 1
+        return httpx.Response(
+            200,
+            content=response_body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    adapter = FeishuWebhookClient(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/ambiguous-response",
+        transport=httpx.MockTransport(handle),
+    )
+    service = NotificationService(
+        session_factory,
+        adapter,
+        web_base_url="https://whysignal.example",
+    )
+    try:
+        first = await service.deliver(signal_id)
+        repeated = await service.deliver(signal_id)
+        recovered = await service.recover_due()
+    finally:
+        await adapter.aclose()
+
+    async with session_factory() as session:
+        attempts = list(
+            await session.scalars(
+                select(NotificationAttemptRecord).where(
+                    NotificationAttemptRecord.signal_id == signal_id
+                )
+            )
+        )
+    assert first.status == "UNKNOWN"
+    assert first.retryable is False
+    assert repeated.status == "UNKNOWN"
+    assert recovered == ()
+    assert calls == 1
+    assert [attempt.status for attempt in attempts] == ["UNKNOWN"]
+
+
 @pytest.mark.asyncio
 async def test_cancelled_send_is_quarantined_as_unknown_before_cancellation_propagates(
     session_factory: async_sessionmaker[AsyncSession],
@@ -760,6 +821,30 @@ async def test_feishu_adapter_accepts_documented_legacy_success_shape() -> None:
         await adapter.aclose()
 
     assert receipt.http_status == 200
+
+
+@pytest.mark.asyncio
+async def test_feishu_explicit_nonzero_business_code_is_definite_retryable_failure() -> None:
+    """明确非零业务码证明本次未送达，可进入有界 FAILED 重试策略。"""
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        """返回可解析且明确失败的飞书业务响应。"""
+        del request
+        return httpx.Response(200, json={"code": 19001, "msg": "rate limited"})
+
+    adapter = FeishuWebhookClient(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/business-failure",
+        transport=httpx.MockTransport(handle),
+    )
+    try:
+        with pytest.raises(NotificationDeliveryError) as raised:
+            await adapter.send(_notification_card(), attempt_id="business-failure")
+    finally:
+        await adapter.aclose()
+
+    assert raised.value.code == "FEISHU_REJECTED"
+    assert raised.value.retryable is True
+    assert raised.value.delivery_uncertain is False
 
 
 @pytest.mark.asyncio

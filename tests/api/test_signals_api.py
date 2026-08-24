@@ -1,3 +1,5 @@
+import base64
+import hmac
 import json
 import os
 from collections.abc import AsyncIterator
@@ -28,6 +30,14 @@ from whysignal.evidence.models import (
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.main import create_app
 from whysignal.persistence.models import SignalRecord
+
+_TEST_CURSOR_SECRET = "test-only-cursor-secret-with-at-least-32-bytes"
+_OLD_PUBLIC_CURSOR_SECRET = "whysignal-demo-cursor-secret-change-me"
+
+
+def _test_settings(*, cursor_secret: str = _TEST_CURSOR_SECRET) -> Settings:
+    """为每个 API 用例显式注入测试专用游标签名密钥。"""
+    return Settings(cursor_secret=cursor_secret)
 
 
 @pytest_asyncio.fixture
@@ -115,7 +125,10 @@ async def test_signal_detail_exposes_complete_reasoning_contract(
         await session.commit()
         signal_id = signal.id
 
-    app = create_app(dependencies=AppDependencies(session_factory=session_factory))
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(session_factory=session_factory),
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -192,7 +205,10 @@ async def test_investigating_is_explicitly_pending_and_corrupt_terminal_fails_cl
         session.add_all((investigating, corrupt))
         await session.commit()
 
-    app = create_app(dependencies=AppDependencies(session_factory=session_factory))
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(session_factory=session_factory),
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -234,7 +250,10 @@ async def test_signal_list_filters_status_and_paginates_with_opaque_cursor(
         session.add_all(rows)
         await session.commit()
 
-    app = create_app(dependencies=AppDependencies(session_factory=session_factory))
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(session_factory=session_factory),
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -257,6 +276,21 @@ async def test_signal_list_filters_status_and_paginates_with_opaque_cursor(
             "/api/signals",
             params={"status": "SUPPRESSED", "cursor": cursor},
         )
+        encoded_payload = cursor.split(".", maxsplit=1)[0]
+        raw_payload = base64.urlsafe_b64decode(
+            encoded_payload + "=" * (-len(encoded_payload) % 4)
+        )
+        old_signature = hmac.new(
+            _OLD_PUBLIC_CURSOR_SECRET.encode(), raw_payload, sha256
+        ).digest()
+        forged_with_old_default = (
+            f"{encoded_payload}."
+            f"{base64.urlsafe_b64encode(old_signature).decode().rstrip('=')}"
+        )
+        old_default_forgery = await client.get(
+            "/api/signals",
+            params={"status": "NOTIFIED", "cursor": forged_with_old_default},
+        )
 
     assert first.status_code == 200
     assert [item["summary"] for item in first.json()["items"]] == ["signal-2"]
@@ -268,6 +302,8 @@ async def test_signal_list_filters_status_and_paginates_with_opaque_cursor(
     assert tampered.json()["detail"]["code"] == "INVALID_CURSOR"
     assert cross_status.status_code == 422
     assert cross_status.json()["detail"]["code"] == "INVALID_CURSOR"
+    assert old_default_forgery.status_code == 422
+    assert old_default_forgery.json()["detail"]["code"] == "INVALID_CURSOR"
 
 
 @pytest.mark.asyncio
@@ -325,6 +361,7 @@ async def test_signal_evidence_returns_lineage_and_integrity_without_storage_pat
         signal_id = signal.id
 
     app = create_app(
+        _test_settings(),
         dependencies=AppDependencies(
             session_factory=session_factory,
             evidence_port=evidence,  # type: ignore[arg-type] - 只替换读取边界
@@ -398,6 +435,7 @@ async def test_evidence_integrity_failure_is_closed_without_lineage_leak(
         signal_id = signal.id
 
     app = create_app(
+        _test_settings(),
         dependencies=AppDependencies(
             session_factory=session_factory,
             evidence_port=evidence,  # type: ignore[arg-type] - 只替换同步存储边界
@@ -499,6 +537,7 @@ async def test_semantica_tamper_is_rejected_by_evidence_api(
         signal_id = signal.id
 
     app = create_app(
+        _test_settings(),
         dependencies=AppDependencies(
             session_factory=session_factory,
             evidence_port=tampered_adapter,
@@ -537,7 +576,10 @@ async def test_feedback_is_idempotent_but_rejects_same_key_with_different_payloa
         await session.commit()
         signal_id = signal.id
 
-    app = create_app(dependencies=AppDependencies(session_factory=session_factory))
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(session_factory=session_factory),
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -566,7 +608,10 @@ async def test_api_errors_are_stably_classified_and_replay_is_not_exposed(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """404、422 使用固定错误码，Task 7 不提前暴露 replay 占位路由。"""
-    app = create_app(dependencies=AppDependencies(session_factory=session_factory))
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(session_factory=session_factory),
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -591,6 +636,7 @@ async def test_injected_dependencies_follow_application_lifecycle(
     """测试注入不创建真实外部资源，应用 lifespan 仍负责启动和等待关闭。"""
     scheduler = RecordingScheduler()
     app = create_app(
+        _test_settings(),
         dependencies=AppDependencies(
             session_factory=session_factory,
             scheduler=scheduler,
@@ -634,6 +680,7 @@ async def test_lifecycle_closes_dependencies_when_scheduler_start_fails(
         closed = True
 
     app = create_app(
+        _test_settings(),
         dependencies=AppDependencies(
             session_factory=session_factory,
             scheduler=scheduler,
@@ -678,6 +725,7 @@ async def test_lifecycle_closes_dependencies_when_scheduler_shutdown_fails(
         closed = True
 
     app = create_app(
+        _test_settings(),
         dependencies=AppDependencies(
             session_factory=session_factory,
             scheduler=scheduler,
@@ -752,6 +800,7 @@ async def test_partial_runtime_construction_closes_every_created_resource(
     with pytest.raises(RuntimeError, match="feishu close failed"):
         await main_module._build_runtime_dependencies(
             Settings(
+                cursor_secret=_TEST_CURSOR_SECRET,
                 database_url="postgresql+asyncpg://unused/whysignal",
                 feishu_webhook_url=(
                     "https://open.feishu.cn/open-apis/bot/v2/hook/fixed-token"

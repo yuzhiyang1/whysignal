@@ -116,15 +116,22 @@ class FeishuWebhookClient:
         except ValueError as error:
             raise NotificationDeliveryError(
                 "FEISHU_INVALID_RESPONSE",
-                retryable=True,
+                retryable=False,
                 http_status=response.status_code,
+                delivery_uncertain=True,
             ) from error
-        if not isinstance(payload, dict) or not (
-            payload.get("code") == 0 or payload.get("StatusCode") == 0
-        ):
+        business_code = _business_status_code(payload)
+        if business_code is None:
+            raise NotificationDeliveryError(
+                "FEISHU_RESPONSE_UNCERTAIN",
+                retryable=False,
+                http_status=response.status_code,
+                delivery_uncertain=True,
+            )
+        if business_code != 0:
             raise NotificationDeliveryError(
                 "FEISHU_REJECTED",
-                retryable=False,
+                retryable=True,
                 http_status=response.status_code,
             )
         provider_message_id = _provider_message_id(payload, response, attempt_id)
@@ -133,6 +140,24 @@ class FeishuWebhookClient:
             delivered_at=datetime.now(UTC),
             http_status=response.status_code,
         )
+
+
+def _business_status_code(payload: object) -> int | None:
+    """只识别飞书已知整数状态字段；缺失、类型漂移或字段冲突均视为不确定。"""
+    if not isinstance(payload, dict):
+        return None
+    status_codes: list[int] = []
+    for field_name in ("code", "StatusCode"):
+        if field_name not in payload:
+            continue
+        value = payload[field_name]
+        # bool 是 int 子类，但不是飞书业务状态码，不能误判 False 为成功。
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        status_codes.append(value)
+    if not status_codes or any(code != status_codes[0] for code in status_codes):
+        return None
+    return status_codes[0]
 
 
 def _interactive_payload(card: SignalNotificationCard) -> dict[str, JsonValue]:

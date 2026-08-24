@@ -5,18 +5,20 @@ from pydantic import ValidationError
 
 from whysignal.config import Settings
 
+_TEST_CURSOR_SECRET = "test-only-cursor-secret-with-at-least-32-bytes"
+
 
 def test_settings_rejects_private_okx_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     """进程环境中出现任何 OKX 私有凭证时，配置必须拒绝启动。"""
     monkeypatch.setenv("OKX_API_KEY", "must-not-exist")
 
     with pytest.raises(ValidationError, match="不接受 OKX 私有凭证"):
-        Settings()
+        Settings(cursor_secret=_TEST_CURSOR_SECRET)
 
 
 def test_settings_has_safe_demo_defaults() -> None:
     """默认配置仅面向 BTC-USDT-SWAP 的本地演示模式。"""
-    settings = Settings()
+    settings = Settings(cursor_secret=_TEST_CURSOR_SECRET)
 
     assert settings.instrument == "BTC-USDT-SWAP"
     assert settings.mode == "demo"
@@ -26,7 +28,20 @@ def test_settings_has_safe_demo_defaults() -> None:
 def test_settings_rejects_non_https_or_non_feishu_webhook() -> None:
     """Webhook 只能由配置注入飞书官方 HTTPS 地址，阻止动态 SSRF 目标。"""
     with pytest.raises(ValidationError, match="飞书官方固定 HTTPS webhook URL"):
-        Settings(feishu_webhook_url="http://127.0.0.1/internal")
+        Settings(
+            cursor_secret=_TEST_CURSOR_SECRET,
+            feishu_webhook_url="http://127.0.0.1/internal",
+        )
+
+
+def test_settings_requires_explicit_cursor_signing_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """启动配置缺少 CURSOR_SECRET 时必须失败，禁止回退到公开固定密钥。"""
+    monkeypatch.delenv("CURSOR_SECRET", raising=False)
+
+    with pytest.raises(ValidationError, match="cursor_secret"):
+        Settings()
 
 
 def test_settings_rejects_short_cursor_signing_secret() -> None:

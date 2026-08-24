@@ -35,13 +35,17 @@ def create_app(
 ) -> FastAPI:
     """创建仅支持演示模式的 WhySignal HTTP 应用。
 
-    允许测试传入配置实例，生产入口则在应用创建时验证环境配置。
+    测试必须显式传入配置；生产入口在 lifespan 启动、对外服务前验证环境配置。
     """
-    effective_settings = settings or Settings()
+    if dependencies is not None and settings is None:
+        raise ValueError("注入测试依赖时必须同时显式注入 Settings")
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         """启动时创建外部资源，关闭时等待 job、flush 证据并释放连接。"""
+        effective_settings = settings or Settings()  # type: ignore[call-arg]
+        # BaseSettings 在运行时从 CURSOR_SECRET 注入必填项，mypy 无法识别环境来源。
+        application.state.settings = effective_settings
         async with AsyncExitStack() as stack:
             runtime = dependencies or await _build_runtime_dependencies(
                 effective_settings
@@ -56,7 +60,8 @@ def create_app(
             yield
 
     app = FastAPI(title="WhySignal", version="0.1.0", lifespan=lifespan)
-    app.state.settings = effective_settings
+    if settings is not None:
+        app.state.settings = settings
     if dependencies is not None:
         # 无 lifespan 的 ASGI 单元测试仍可使用显式注入，不会创建真实资源。
         app.state.dependencies = dependencies

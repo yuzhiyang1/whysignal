@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     model_name: str = "gpt-4.1-mini"
     feishu_webhook_url: str = ""
     web_base_url: str = "http://localhost:5173"
-    cursor_secret: str = "whysignal-demo-cursor-secret-change-me"
+    cursor_secret: str
     semantica_path: Path = Path("./data/semantica/")
 
     @field_validator("cursor_secret")
