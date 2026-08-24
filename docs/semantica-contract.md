@@ -28,7 +28,7 @@ Semantica 不是顶层聚合导出；上述类必须从各自子模块导入。
 
 | 领域语义 | Semantica 0.6.5 字段 | PROV-O 导出 |
 | --- | --- | --- |
-| 派生来源 | `parent_entity_id`，其他来源也放入 `used_entities` | `wasDerivedFrom` |
+| 派生来源 | 仅 `parent_entity_id` 表示明确派生父项 | Entity `wasDerivedFrom` Entity |
 | 实际使用 | `used_entities` | Activity `used` Entity |
 | 生成活动 | `activity_id` | `wasGeneratedBy` |
 | 归属主体 | `agent_id` | `wasAttributedTo` |
@@ -37,6 +37,13 @@ Semantica 不是顶层聚合导出；上述类必须从各自子模块导入。
 三类实体 ID 均由 kind 前缀和 `sha256(external_id)` 组成，跨进程、跨 SQLite 文件
 可重复生成；相同 external ID 的完全相同重试直接返回已有引用，不产生版本副本。
 领域模型在运行时只接受 `BTC-USDT-SWAP`。
+
+`EvidenceLineage` 的 `used` 关系主体是 activity，而不是 AgentDecision entity；决策
+entity 通过 `wasGeneratedBy` 指向该 activity。0.6.5 的原始 JSON-LD 会把
+`used_entities` 中非 `parent_entity_id` 的条目额外声明为 `wasDerivedFrom`。adapter
+保留 `semantica_raw_prov_jsonld` 作为真实上游证据，同时在
+`semantica_prov_jsonld` 中只移除这组多余的 plain/qualified derivation，保留原始
+Activity `used`、`wasGeneratedBy` 和 `wasAttributedTo` 三元组。
 
 ## 六项契约结果
 
@@ -49,15 +56,20 @@ Semantica 不是顶层聚合导出；上述类必须从各自子模块导入。
 4. **adapter 重启恢复：PASS。** 新 adapter 读取 lineage、ContextGraph JSON、FAISS
    index，并比对恢复向量及 used refs。
 5. **篡改校验：PASS。** 测试用 SQLite 副本的 metadata 哈希被修改后，
-   `verify_integrity()` 返回 `business_content_hash_mismatch`。
+   `verify_integrity()` 返回 `business_content_hash_mismatch`；ContextGraph 的 hash、
+   instrument、outcome、reasoning、confidence、timestamp、used refs 任一字段在磁盘
+   被改动，重启后也会返回对应 mismatch。
 6. **JSON 导出：PASS。** 输出可由 `json.loads()` 读取，包含 `root_entity_id`、根限定
-   lineage、完整性结果和 Semantica 生成的 PROV JSON-LD。
+   lineage、完整性结果和 Semantica 生成的原始/规范化 PROV JSON-LD。测试用 RDF
+   解析器逐项核对 `wasDerivedFrom`、Activity `used`、`wasGeneratedBy`、
+   `wasAttributedTo` 的精确主体/客体 ID，并与新的 `ProvenanceManager` 直接读取的
+   原始 lineage 交叉验证。
 
 最终命令：
 
 ```powershell
 uv run pytest tests/contract -q
-# 6 passed；同时出现 36 条 Semantica datetime.utcnow() 弃用警告
+# 以 task-2-report.md 中最后一次执行结果为准
 ```
 
 ## 状态持久化和原子提交
@@ -67,6 +79,17 @@ uv run pytest tests/contract -q
 generation，最后用 `os.replace()` 原子替换 `CURRENT` 指针。启动只加载 `CURRENT`
 指向且三件套完整的 generation，因此不会读取半写状态。Semantica 的 SQLite 实现
 每次公共调用均关闭连接；契约测试退出后临时目录可直接回收，没有 adapter 后台线程。
+
+由于 Semantica 的 SQLite 写入与本地 generation 不属于同一事务，adapter 会在调用
+`track_entity()` 前原子写入 `decision-intents/intent-*.json` outbox。只有 CURRENT
+替换成功后才删除 intent。若进程在 SQLite→generation 或 generation→CURRENT 之间
+失败，合法幂等重试会先丢弃同进程脏内存、只加载 CURRENT 指向的已提交 generation，
+再按完整 intent 重建 ContextGraph/FAISS 并重新 flush。故障注入测试覆盖重启重试和
+同进程重试，且旧 CURRENT 在注入期间保持不变。
+
+所有 `source_refs` / `used_refs` 在写新证据前均从真实 lineage 解析，并逐项比较 ID、
+kind、UTC 时间和 content hash；随后执行完整性校验。字段伪造或来源自身被篡改都会在
+进入 `track_entity()` 前被拒绝。
 
 ## 0.6.5 差异与兼容边界
 
@@ -80,9 +103,16 @@ generation，最后用 `os.replace()` 原子替换 `CURRENT` 指针。启动只�
   canonical metadata hash 一并绑定到 Semantica 实际参与 checksum 的
   `source_document`，读取时重算后再给出完整性结论。
 - **没有普通 JSON bundle API。** 0.6.5 提供 `export_prov("jsonld")`，没有根限定的
-  普通 JSON 导出。adapter 输出稳定的 WhySignal JSON wrapper，并嵌入 Semantica
-  生成的 JSON-LD；当前 JSON-LD 是 SQLite 存储级快照，而 wrapper 中的 lineage 是
-  root 限定。
+  普通 JSON 导出。adapter 输出稳定的 WhySignal JSON wrapper；
+  `semantica_raw_prov_jsonld` 是 `export_prov("jsonld")` 的未修改结果，
+  `semantica_prov_jsonld` 是上述 used/derivation 兼容层的规范化结果。两者仍是 SQLite
+  存储级快照，而 wrapper 中的 lineage 是 root 限定。
+- **`used_entities` 导出过度派生。** 0.6.5 的实现除 Activity `prov:used` 外，还会对
+  每个非 parent used entity 生成 Entity `prov:wasDerivedFrom` 及 qualified derivation。
+  0.6.5 没有公开的 entries 列举 API；adapter 因而把非公开
+  `ProvenanceManager.storage.retrieve_all()` 明确收口为兼容层，结合上游
+  `DEFAULT_BASE_URI` 定位并移除这些额外 triples。原始 JSON-LD 同时保留在 bundle，
+  未伪称上游已经修复；升级 Semantica 时必须先重跑本契约。
 - **上游时间警告。** `track_entity()` 内部仍使用 naive `datetime.utcnow()`，在
   Python 3.12 会发出弃用警告。WhySignal 的领域时间、metadata 和 Activity 时间均为
   UTC aware ISO 8601；上游生成时间保留 0.6.5 原样，未伪装为 aware datetime。

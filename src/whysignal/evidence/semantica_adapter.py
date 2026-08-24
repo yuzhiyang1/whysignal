@@ -15,7 +15,10 @@ from typing import Any, cast
 from uuid import uuid4
 
 import numpy as np
-from semantica.provenance.manager import ProvenanceManager  # type: ignore[import-untyped]
+from semantica.provenance.manager import (  # type: ignore[import-untyped]
+    DEFAULT_BASE_URI,
+    ProvenanceManager,
+)
 
 from whysignal.evidence.models import (
     EvidenceDecision,
@@ -28,6 +31,23 @@ from whysignal.evidence.models import (
     ExportFormat,
     IntegrityResult,
     JsonObject,
+)
+
+_DECISION_STATE_RESERVED_KEYS = frozenset(
+    {
+        "category",
+        "confidence",
+        "content",
+        "content_hash",
+        "decision_maker",
+        "instrument",
+        "node2vec_embedding",
+        "outcome",
+        "reasoning",
+        "reasoning_embedding",
+        "timestamp",
+        "used_refs",
+    }
 )
 
 
@@ -145,6 +165,11 @@ class SemanticaAdapter:
         """持久化 AgentDecision 及本地决策状态。"""
         if not used_refs:
             raise ValueError("AgentDecision 至少需要一个实际使用的证据")
+        conflicting_keys = _DECISION_STATE_RESERVED_KEYS.intersection(decision.metadata)
+        if conflicting_keys:
+            raise ValueError(
+                f"decision.metadata 不得覆盖保留字段：{', '.join(sorted(conflicting_keys))}"
+            )
         self._require_existing_refs(used_refs)
         ref = _make_ref(
             EvidenceKind.AGENT_DECISION,
@@ -173,10 +198,29 @@ class SemanticaAdapter:
             metadata,
         )
         if self._has_idempotent_entry(ref, metadata, source, used_refs):
-            state_failures = self._decision_state_failures(
-                ref,
-                self._provenance.get_lineage(ref.entity_id).get("lineage_chain", []),
+            intent_exists = self._decision_intent_path(ref).is_file()
+            raw_entries = self._provenance.get_lineage(ref.entity_id).get(
+                "lineage_chain", []
             )
+            if intent_exists:
+                self._write_decision_intent(ref, decision, used_refs)
+                self._restore_committed_decision_state()
+                committed_failures = self._decision_state_failures(ref, raw_entries)
+                recoverable_missing_state = committed_failures in (
+                    ["decision_state_missing"],
+                    ["context_graph_decision_missing", "faiss_decision_missing"],
+                )
+                if committed_failures and not recoverable_missing_state:
+                    raise RuntimeError(
+                        "已提交决策 state 校验失败："
+                        f"{', '.join(committed_failures)}"
+                    )
+                if recoverable_missing_state:
+                    self._record_local_decision_state(ref, decision, used_refs)
+                    self.flush()
+                self._clear_decision_intent(ref)
+                return ref
+            state_failures = self._decision_state_failures(ref, raw_entries)
             if state_failures == ["decision_state_missing"]:
                 self._record_local_decision_state(ref, decision, used_refs)
                 self.flush()
@@ -185,6 +229,7 @@ class SemanticaAdapter:
                     f"现有决策 state 校验失败：{', '.join(state_failures)}"
                 )
             return ref
+        self._write_decision_intent(ref, decision, used_refs)
         entry = self._provenance.track_entity(
             entity_id=ref.entity_id,
             source=source,
@@ -202,6 +247,7 @@ class SemanticaAdapter:
 
         self._record_local_decision_state(ref, decision, used_refs)
         self.flush()
+        self._clear_decision_intent(ref)
         return ref
 
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:
@@ -261,7 +307,13 @@ class SemanticaAdapter:
             raise ValueError(f"不支持的证据导出格式：{format}")
         lineage = self.get_lineage(root_ref)
         integrity = self.verify_integrity(root_ref)
-        semantica_jsonld = json.loads(self._provenance.export_prov(format="jsonld"))
+        semantica_raw_jsonld = json.loads(
+            self._provenance.export_prov(format="jsonld")
+        )
+        semantica_jsonld = self._normalize_semantica_jsonld(
+            semantica_raw_jsonld,
+            self._provenance.storage.retrieve_all(),
+        )
         bundle = {
             "format": "whysignal-evidence-bundle-v1",
             "root_entity_id": root_ref.entity_id,
@@ -291,6 +343,7 @@ class SemanticaAdapter:
                 ],
             },
             "semantica_prov_jsonld": semantica_jsonld,
+            "semantica_raw_prov_jsonld": semantica_raw_jsonld,
         }
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
@@ -298,6 +351,35 @@ class SemanticaAdapter:
             encoding="utf-8",
         )
         return output
+
+    @staticmethod
+    def _normalize_semantica_jsonld(
+        document: object,
+        entries: Sequence[Any],
+    ) -> object:
+        """移除 0.6.5 把额外 used entity 同时声明为派生的过度表达。"""
+        from rdflib import Graph, Namespace, URIRef
+
+        prov = Namespace("http://www.w3.org/ns/prov#")
+        graph = Graph()
+        graph.parse(data=json.dumps(document), format="json-ld")
+        for entry in entries:
+            entity = URIRef(f"{DEFAULT_BASE_URI}{entry.entity_id}")
+            parent_id = entry.parent_entity_id
+            for used_id in entry.used_entities:
+                if used_id == parent_id:
+                    continue
+                used_entity = URIRef(f"{DEFAULT_BASE_URI}{used_id}")
+                graph.remove((entity, prov.wasDerivedFrom, used_entity))
+                for derivation in tuple(
+                    graph.objects(entity, prov.qualifiedDerivation)
+                ):
+                    if (derivation, prov.entity, used_entity) not in graph:
+                        continue
+                    graph.remove((entity, prov.qualifiedDerivation, derivation))
+                    graph.remove((derivation, None, None))
+        serialized = graph.serialize(format="json-ld")
+        return json.loads(str(serialized))
 
     def flush(self) -> None:
         """原子保存 ContextGraph 与 FAISS 决策状态。"""
@@ -391,12 +473,16 @@ class SemanticaAdapter:
 
     @staticmethod
     def _relations_from_entry(entry: dict[str, Any]) -> tuple[EvidenceRelation, ...]:
-        """按 Semantica 0.6.5 的 export_prov 规则还原稳定关系。"""
+        """按 PROV-O 主客体语义还原稳定关系，并隔离 0.6.5 过度派生。"""
         from whysignal.evidence.models import EvidenceRelationType
 
         subject_id = str(entry["entity_id"])
         parent_id = entry.get("parent_entity_id")
         used_ids = tuple(str(item) for item in (entry.get("used_entities") or []))
+        activity_id = entry.get("activity_id")
+        activity_subject = (
+            str(activity_id) if activity_id and activity_id != "unknown" else None
+        )
         relations: list[EvidenceRelation] = []
         if parent_id:
             relations.append(
@@ -406,25 +492,21 @@ class SemanticaAdapter:
                     str(parent_id),
                 )
             )
-        for used_id in used_ids:
-            if used_id != parent_id:
+        if activity_subject is not None:
+            for used_id in used_ids:
                 relations.append(
                     EvidenceRelation(
-                        EvidenceRelationType.WAS_DERIVED_FROM,
-                        subject_id,
+                        EvidenceRelationType.USED,
+                        activity_subject,
                         used_id,
                     )
                 )
-            relations.append(
-                EvidenceRelation(EvidenceRelationType.USED, subject_id, used_id)
-            )
-        activity_id = entry.get("activity_id")
-        if activity_id and activity_id != "unknown":
+        if activity_subject is not None:
             relations.append(
                 EvidenceRelation(
                     EvidenceRelationType.WAS_GENERATED_BY,
                     subject_id,
-                    str(activity_id),
+                    activity_subject,
                 )
             )
         agent_id = entry.get("agent_id")
@@ -439,14 +521,29 @@ class SemanticaAdapter:
         return tuple(relations)
 
     def _require_existing_refs(self, refs: Sequence[EvidenceRef]) -> None:
-        """在交给 Semantica 前拒绝悬空业务引用。"""
-        missing = [
-            ref.entity_id
-            for ref in refs
-            if not self._provenance.get_lineage(ref.entity_id)
-        ]
-        if missing:
-            raise KeyError(f"来源证据不存在：{', '.join(missing)}")
+        """拒绝悬空、字段不一致或完整性失效的来源引用。"""
+        for ref in refs:
+            raw_lineage: dict[str, Any] = self._provenance.get_lineage(ref.entity_id)
+            raw_entries = raw_lineage.get("lineage_chain", [])
+            root_entry = next(
+                (
+                    entry
+                    for entry in raw_entries
+                    if entry.get("entity_id") == ref.entity_id
+                ),
+                None,
+            )
+            if root_entry is None:
+                raise KeyError(f"来源证据不存在：{ref.entity_id}")
+            persisted_ref = self._ref_from_entry(root_entry)
+            integrity = self.verify_integrity(persisted_ref)
+            if not integrity.valid:
+                raise RuntimeError(
+                    "来源证据完整性校验失败："
+                    f"{ref.entity_id} ({', '.join(integrity.failures)})"
+                )
+            if persisted_ref != ref:
+                raise ValueError(f"来源证据引用不匹配：{ref.entity_id}")
 
     def _has_idempotent_entry(
         self,
@@ -513,10 +610,10 @@ class SemanticaAdapter:
             timestamp=decision.decided_at,
             decision_maker="whysignal:agent:market-investigator",
             metadata={
+                **dict(decision.metadata),
                 "content_hash": decision.content_hash,
                 "instrument": decision.instrument,
                 "used_refs": [used_ref.entity_id for used_ref in used_refs],
-                **dict(decision.metadata),
             },
         )
         self._context_graph.add_decision(semantica_decision)
@@ -542,6 +639,59 @@ class SemanticaAdapter:
             "vector": vector,
             "metadata": vector_metadata,
         }
+
+    def _write_decision_intent(
+        self,
+        ref: EvidenceRef,
+        decision: EvidenceDecision,
+        used_refs: Sequence[EvidenceRef],
+    ) -> None:
+        """在 SQLite 提交前原子保存足以重放本地 state 的决策意图。"""
+        intent_path = self._decision_intent_path(ref)
+        intent = {
+            "format_version": 1,
+            "ref": _ref_payload(ref),
+            "decision": {
+                "external_id": decision.external_id,
+                "decided_at": decision.decided_at.isoformat(),
+                "outcome": decision.outcome,
+                "reasoning": decision.reasoning,
+                "confidence": decision.confidence,
+                "content_hash": decision.content_hash,
+                "instrument": decision.instrument,
+                "metadata": dict(decision.metadata),
+            },
+            "used_refs": [_ref_payload(used_ref) for used_ref in used_refs],
+        }
+        intent_path.parent.mkdir(parents=True, exist_ok=True)
+        if intent_path.is_file():
+            existing = json.loads(intent_path.read_text(encoding="utf-8"))
+            if existing != intent:
+                raise RuntimeError(f"待重放决策意图与本次重试不一致：{ref.entity_id}")
+            return
+        intent_temp = intent_path.parent / f".{intent_path.name}-{uuid4().hex}"
+        intent_temp.write_text(
+            json.dumps(intent, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(intent_temp, intent_path)
+
+    def _decision_intent_path(self, ref: EvidenceRef) -> Path:
+        """返回不含业务 ID 特殊字符的 adapter 私有 outbox 路径。"""
+        digest = sha256(ref.entity_id.encode("utf-8")).hexdigest()
+        return self._state_path / "decision-intents" / f"intent-{digest}.json"
+
+    def _clear_decision_intent(self, ref: EvidenceRef) -> None:
+        """仅在 CURRENT 已提交后删除对应决策意图。"""
+        self._decision_intent_path(ref).unlink(missing_ok=True)
+
+    def _restore_committed_decision_state(self) -> None:
+        """丢弃同进程脏内存，并只从 CURRENT generation 重建状态。"""
+        self._context_graph = None
+        self._faiss_store = None
+        self._decision_vectors = {}
+        if (self._state_path / "CURRENT").is_file():
+            self._load_decision_state()
 
     def _ensure_empty_decision_state(self) -> None:
         """按需创建禁用高级分析的 Semantica 本地决策组件。"""
@@ -653,12 +803,51 @@ class SemanticaAdapter:
             (entry for entry in raw_entries if entry.get("entity_id") == ref.entity_id),
             None,
         )
+        root_metadata = (root_entry or {}).get("metadata") or {}
+        if not isinstance(root_metadata, dict):
+            failures.append("provenance_decision_metadata_invalid")
+            return failures
         expected_used = tuple(
             str(item) for item in ((root_entry or {}).get("used_entities") or [])
         )
         node_metadata = (node or {}).get("metadata") or {}
+        context_checks = (
+            (
+                "content_hash",
+                root_metadata.get("content_hash"),
+                "context_graph_content_hash_mismatch",
+            ),
+            (
+                "instrument",
+                root_metadata.get("instrument"),
+                "context_graph_instrument_mismatch",
+            ),
+            ("outcome", root_metadata.get("outcome"), "context_graph_outcome_mismatch"),
+            (
+                "reasoning",
+                root_metadata.get("reasoning"),
+                "context_graph_reasoning_mismatch",
+            ),
+            (
+                "confidence",
+                root_metadata.get("confidence"),
+                "context_graph_confidence_mismatch",
+            ),
+            (
+                "timestamp",
+                root_metadata.get("occurred_at"),
+                "context_graph_timestamp_mismatch",
+            ),
+        )
+        for field, expected, failure in context_checks:
+            if node_metadata.get(field) != expected:
+                failures.append(failure)
         if tuple(node_metadata.get("used_refs") or ()) != expected_used:
             failures.append("context_graph_used_refs_mismatch")
+        if vector_metadata.get("kind") != EvidenceKind.AGENT_DECISION.value:
+            failures.append("faiss_kind_mismatch")
+        if vector_metadata.get("content_hash") != root_metadata.get("content_hash"):
+            failures.append("faiss_content_hash_mismatch")
         if tuple(vector_metadata.get("used_refs") or ()) != expected_used:
             failures.append("faiss_used_refs_mismatch")
         expected_vector = np.asarray(_decision_vector(ref.content_hash), dtype=np.float32)
@@ -731,6 +920,16 @@ def _metadata_hash(metadata: dict[str, Any]) -> str:
         sort_keys=True,
     )
     return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _ref_payload(ref: EvidenceRef) -> dict[str, str]:
+    """将稳定领域引用编码为 adapter 私有 outbox JSON。"""
+    return {
+        "entity_id": ref.entity_id,
+        "kind": ref.kind.value,
+        "occurred_at": ref.occurred_at.isoformat(),
+        "content_hash": ref.content_hash,
+    }
 
 
 def _decision_vector(content_hash: str) -> list[float]:

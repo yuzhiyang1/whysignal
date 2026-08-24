@@ -2,12 +2,19 @@
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+from rdflib import Graph, Namespace, URIRef
+from semantica.provenance.manager import ProvenanceManager
+
 from whysignal.evidence.models import (
+    EvidenceDecision,
     EvidenceFeature,
+    EvidenceKind,
     EvidenceObservation,
     EvidenceRelationType,
     ExportFormat,
@@ -97,6 +104,109 @@ def test_json_export_contains_root_entity_id(tmp_path: Path) -> None:
     assert bundle["semantica_prov_jsonld"]
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("kind", EvidenceKind.DERIVED_FEATURE),
+        ("occurred_at", datetime(2026, 8, 24, tzinfo=UTC) + timedelta(seconds=1)),
+        ("content_hash", "0" * 64),
+    ],
+)
+def test_source_ref_must_match_persisted_kind_time_and_hash(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    adapter = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    observation_ref = adapter.record_observation(_observation())
+    forged_ref = replace(observation_ref, **{field: value})
+
+    with pytest.raises(ValueError, match="来源证据引用不匹配"):
+        adapter.record_derivation(_feature(), [forged_ref])
+
+
+def test_tampered_source_cannot_be_used_for_derivation(tmp_path: Path) -> None:
+    provenance_path = tmp_path / "provenance.db"
+    adapter = SemanticaAdapter(provenance_path, tmp_path / "agent_state")
+    observation_ref = adapter.record_observation(_observation())
+    with sqlite3.connect(provenance_path) as connection:
+        row = connection.execute(
+            "SELECT metadata FROM provenance WHERE entity_id = ?",
+            (observation_ref.entity_id,),
+        ).fetchone()
+        assert row is not None
+        metadata = json.loads(row[0])
+        metadata["content_hash"] = "0" * 64
+        connection.execute(
+            "UPDATE provenance SET metadata = ? WHERE entity_id = ?",
+            (json.dumps(metadata), observation_ref.entity_id),
+        )
+
+    with pytest.raises(RuntimeError, match="来源证据完整性校验失败"):
+        adapter.record_derivation(_feature(), [observation_ref])
+
+
+def test_real_semantica_jsonld_relations_match_raw_lineage(tmp_path: Path) -> None:
+    provenance_path = tmp_path / "provenance.db"
+    adapter = SemanticaAdapter(provenance_path, tmp_path / "agent_state")
+    observation_ref = adapter.record_observation(_observation())
+    feature_ref = adapter.record_derivation(_feature(), [observation_ref])
+    decision_ref = adapter.record_decision(
+        _decision(),
+        [feature_ref, observation_ref],
+    )
+    output = adapter.export_bundle(
+        decision_ref,
+        tmp_path / "decision-evidence.json",
+        ExportFormat.JSON,
+    )
+    bundle = json.loads(output.read_text(encoding="utf-8"))
+    raw_graph = _parse_jsonld(bundle["semantica_raw_prov_jsonld"])
+    normalized_graph = _parse_jsonld(bundle["semantica_prov_jsonld"])
+
+    prov = Namespace("http://www.w3.org/ns/prov#")
+    entity = _semantica_uri(decision_ref.entity_id)
+    feature = _semantica_uri(feature_ref.entity_id)
+    observation = _semantica_uri(observation_ref.entity_id)
+    activity = _semantica_uri("whysignal:activity:agent-investigation")
+    agent = _semantica_uri("whysignal:agent:market-investigator")
+
+    assert set(raw_graph.objects(feature, prov.wasDerivedFrom)) == {observation}
+    assert set(raw_graph.objects(activity, prov.used)) == {feature, observation}
+    assert set(raw_graph.objects(entity, prov.wasGeneratedBy)) == {activity}
+    assert set(raw_graph.objects(entity, prov.wasAttributedTo)) == {agent}
+    assert set(raw_graph.objects(entity, prov.used)) == set()
+    # 0.6.5 会把额外 used entity 同时导出为派生；兼容输出只保留显式 parent。
+    assert set(normalized_graph.objects(entity, prov.wasDerivedFrom)) == {feature}
+    assert set(normalized_graph.objects(activity, prov.used)) == {feature, observation}
+    assert set(normalized_graph.objects(entity, prov.wasGeneratedBy)) == {activity}
+    assert set(normalized_graph.objects(entity, prov.wasAttributedTo)) == {agent}
+
+    raw_lineage = ProvenanceManager(storage_path=str(provenance_path)).get_lineage(
+        decision_ref.entity_id
+    )
+    root_entry = next(
+        item
+        for item in raw_lineage["lineage_chain"]
+        if item["entity_id"] == decision_ref.entity_id
+    )
+    domain_lineage = adapter.get_lineage(decision_ref)
+    domain_used = {
+        relation.object_id
+        for relation in domain_lineage.relations
+        if relation.relation_type is EvidenceRelationType.USED
+        and relation.subject_id == "whysignal:activity:agent-investigation"
+    }
+
+    assert root_entry["parent_entity_id"] == feature_ref.entity_id
+    assert set(root_entry["used_entities"]) == domain_used == {
+        feature_ref.entity_id,
+        observation_ref.entity_id,
+    }
+    assert root_entry["activity_id"] == "whysignal:activity:agent-investigation"
+    assert root_entry["agent_id"] == "whysignal:agent:market-investigator"
+
+
 def _observation() -> EvidenceObservation:
     return EvidenceObservation(
         external_id="okx:ticker:BTC-USDT-SWAP:2026-08-24T00:00:00Z",
@@ -115,3 +225,25 @@ def _feature() -> EvidenceFeature:
         content_hash=sha256(b"oi-change-feature").hexdigest(),
         metadata={"value": "3.1", "unit": "percent"},
     )
+
+
+def _decision() -> EvidenceDecision:
+    return EvidenceDecision(
+        external_id="decision:oi-investigation:BTC-USDT-SWAP:2026-08-24T00:06:00Z",
+        decided_at=datetime(2026, 8, 24, 0, 6, tzinfo=UTC),
+        outcome="INCONCLUSIVE",
+        reasoning="持仓变化需要结合价格快照继续调查。",
+        confidence=0.58,
+        content_hash=sha256(b"oi-investigation-decision").hexdigest(),
+        metadata={"rule_version": "oi_investigation.v1"},
+    )
+
+
+def _parse_jsonld(document: object) -> Graph:
+    graph = Graph()
+    graph.parse(data=json.dumps(document), format="json-ld")
+    return graph
+
+
+def _semantica_uri(identifier: str) -> URIRef:
+    return URIRef(f"https://semantica.dev/ns#{identifier}")

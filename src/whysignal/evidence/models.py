@@ -111,7 +111,7 @@ class EvidenceRef:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceRelation:
-    """两个稳定证据 ID 之间的 PROV-O 关系。"""
+    """稳定实体、活动或主体 ID 之间的 PROV-O 关系。"""
 
     relation_type: EvidenceRelationType
     subject_id: str
@@ -127,11 +127,19 @@ class EvidenceLineage:
     relations: tuple[EvidenceRelation, ...]
 
     def related_ids(self, relation_type: EvidenceRelationType) -> tuple[str, ...]:
-        """返回根证据在指定关系下直接引用的实体 ID。"""
+        """返回根实体或其生成活动在指定关系下直接引用的 ID。"""
+        subjects = {self.root_ref.entity_id}
+        if relation_type is EvidenceRelationType.USED:
+            subjects.update(
+                relation.object_id
+                for relation in self.relations
+                if relation.subject_id == self.root_ref.entity_id
+                and relation.relation_type is EvidenceRelationType.WAS_GENERATED_BY
+            )
         return tuple(
             relation.object_id
             for relation in self.relations
-            if relation.subject_id == self.root_ref.entity_id
+            if relation.subject_id in subjects
             and relation.relation_type is relation_type
         )
 
