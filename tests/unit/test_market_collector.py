@@ -4,10 +4,12 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import httpx
 import pytest
 
 from whysignal.market.collector import MarketCollectionFailed, MarketCollector
 from whysignal.market.models import MarketDataError, MarketSnapshot
+from whysignal.market.okx_client import OkxPublicMarketClient
 
 AS_OF = datetime(2026, 8, 24, 10, 0, 2, tzinfo=UTC)
 
@@ -16,18 +18,72 @@ AS_OF = datetime(2026, 8, 24, 10, 0, 2, tzinfo=UTC)
 async def test_collect_persists_complete_snapshot_idempotently() -> None:
     """完整且新鲜的三端点数据应保存为四条原始市场观察并返回快照。"""
     writer = FakeObservationWriter()
-    collector = MarketCollector(FakeMarketDataPort(_snapshot()), writer)
+    collector = MarketCollector(FakeMarketDataPort(_snapshot()), writer, clock=lambda: AS_OF)
 
     result = await collector.collect(AS_OF)
 
     assert result == _snapshot()
     assert [(item["kind"], item["numeric_value"]) for item in writer.writes] == [
-        ("PRICE", 64234.5),
-        ("VOLUME_24H", 123456.789),
-        ("OPEN_INTEREST", 2500000.125),
-        ("FUNDING_RATE", 0.0001),
+        ("PRICE", Decimal("64234.5")),
+        ("VOLUME_24H", Decimal("123456.789")),
+        ("OPEN_INTEREST", Decimal("2500000.125")),
+        ("FUNDING_RATE", Decimal("0.00010000")),
     ]
     assert all(item["source"] == "OKX" for item in writer.writes)
+
+
+@pytest.mark.asyncio
+async def test_collect_accepts_response_timestamp_between_cycle_start_and_completion() -> None:
+    """请求期间到达的数据不能因晚于 cycle 起点一毫秒而被错误判为未来数据。"""
+    cycle_started_at = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
+    validation_completed_at = cycle_started_at + timedelta(seconds=1)
+    response_during_request = replace(
+        _snapshot(),
+        price_observed_at=cycle_started_at + timedelta(milliseconds=1),
+        open_interest_observed_at=cycle_started_at + timedelta(milliseconds=2),
+        funding_observed_at=cycle_started_at + timedelta(milliseconds=3),
+    )
+    writer = FakeObservationWriter()
+    collector = MarketCollector(
+        FakeMarketDataPort(response_during_request),
+        writer,
+        clock=lambda: validation_completed_at,
+    )
+
+    result = await collector.collect(cycle_started_at)
+
+    assert result == response_during_request
+    assert [item["kind"] for item in writer.writes] == [
+        "PRICE",
+        "VOLUME_24H",
+        "OPEN_INTEREST",
+        "FUNDING_RATE",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_collect_future_beyond_completion_clock_skew_fails_closed() -> None:
+    """晚于请求完成时刻及明确时钟容忍度的数据必须失败并留下 gap。"""
+    validation_completed_at = datetime(2026, 8, 24, 10, 0, 1, tzinfo=UTC)
+    future_snapshot = replace(
+        _snapshot(),
+        price_observed_at=validation_completed_at + timedelta(seconds=2),
+        open_interest_observed_at=validation_completed_at + timedelta(seconds=2),
+        funding_observed_at=validation_completed_at + timedelta(seconds=2),
+    )
+    writer = FakeObservationWriter()
+    collector = MarketCollector(
+        FakeMarketDataPort(future_snapshot),
+        writer,
+        max_clock_skew_seconds=1,
+        clock=lambda: validation_completed_at,
+    )
+
+    with pytest.raises(MarketCollectionFailed, match="FUTURE_DATA"):
+        await collector.collect(AS_OF)
+
+    assert writer.writes[0]["kind"] == "COLLECTION_GAP"
+    assert writer.writes[0]["snapshot"]["category"] == "FUTURE_DATA"
 
 
 @pytest.mark.asyncio
@@ -35,7 +91,7 @@ async def test_collect_missing_metric_fails_closed_and_records_gap() -> None:
     """任一指标缺失时不可返回部分或旧快照，必须写入可审计缺口。"""
     writer = FakeObservationWriter()
     incomplete = replace(_snapshot(), funding_rate=None)
-    collector = MarketCollector(FakeMarketDataPort(incomplete), writer)
+    collector = MarketCollector(FakeMarketDataPort(incomplete), writer, clock=lambda: AS_OF)
 
     with pytest.raises(MarketCollectionFailed, match="MISSING_FIELDS"):
         await collector.collect(AS_OF)
@@ -59,7 +115,11 @@ async def test_collect_stale_data_fails_closed_and_records_gap() -> None:
     writer = FakeObservationWriter()
     stale = replace(_snapshot(), funding_observed_at=AS_OF - timedelta(seconds=61))
     collector = MarketCollector(
-        FakeMarketDataPort(stale), writer, max_staleness_seconds=60, max_timestamp_skew_seconds=60
+        FakeMarketDataPort(stale),
+        writer,
+        max_staleness_seconds=60,
+        max_timestamp_skew_seconds=60,
+        clock=lambda: AS_OF,
     )
 
     with pytest.raises(MarketCollectionFailed, match="STALE_DATA"):
@@ -74,7 +134,9 @@ async def test_collect_time_skew_fails_closed_and_records_gap() -> None:
     """三端点时间差超阈值时不能拼装成看似同周期的快照。"""
     writer = FakeObservationWriter()
     skewed = replace(_snapshot(), funding_observed_at=AS_OF - timedelta(seconds=7))
-    collector = MarketCollector(FakeMarketDataPort(skewed), writer, max_timestamp_skew_seconds=5)
+    collector = MarketCollector(
+        FakeMarketDataPort(skewed), writer, max_timestamp_skew_seconds=5, clock=lambda: AS_OF
+    )
 
     with pytest.raises(MarketCollectionFailed, match="TIMESTAMP_SKEW"):
         await collector.collect(AS_OF)
@@ -86,7 +148,7 @@ async def test_collect_time_skew_fails_closed_and_records_gap() -> None:
 async def test_collect_source_error_records_gap_and_does_not_return_snapshot() -> None:
     """请求重试耗尽后，采集器应留下 gap 审计而非交给下游规则一个旧快照。"""
     writer = FakeObservationWriter()
-    collector = MarketCollector(FailingMarketDataPort(), writer)
+    collector = MarketCollector(FailingMarketDataPort(), writer, clock=lambda: AS_OF)
 
     with pytest.raises(MarketCollectionFailed, match="OKX_RETRY_EXHAUSTED"):
         await collector.collect(AS_OF)
@@ -99,6 +161,37 @@ async def test_collect_source_error_records_gap_and_does_not_return_snapshot() -
     }
 
 
+@pytest.mark.asyncio
+async def test_collect_2xx_html_records_invalid_json_gap() -> None:
+    """OKX 返回 200 HTML 时，collector 必须记录分类 gap 而非抛出原始解码错误。"""
+    writer = FakeObservationWriter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=b"<html>gateway</html>")
+
+    async with OkxPublicMarketClient(transport=httpx.MockTransport(handler)) as client:
+        collector = MarketCollector(client, writer, clock=lambda: AS_OF)
+        with pytest.raises(MarketCollectionFailed, match="OKX_INVALID_JSON"):
+            await collector.collect(AS_OF)
+
+    assert writer.writes == [
+        {
+            "source": "OKX",
+            "instrument": "BTC-USDT-SWAP",
+            "observed_at": AS_OF,
+            "kind": "COLLECTION_GAP",
+            "numeric_value": None,
+            "unit": None,
+            "snapshot": {
+                "category": "OKX_INVALID_JSON",
+                "reason": "OKX 2xx 响应不是合法 JSON",
+                "endpoint": "/api/v5/market/ticker",
+            },
+        }
+    ]
+
+
 class FakeMarketDataPort:
     """返回固定市场快照的离线数据端口。"""
 
@@ -108,7 +201,7 @@ class FakeMarketDataPort:
     async def fetch_snapshot(self, instrument: str, as_of: datetime) -> MarketSnapshot:
         """模拟受控数据源的单次快照读取。"""
         assert instrument == "BTC-USDT-SWAP"
-        assert as_of == AS_OF
+        assert as_of.tzinfo is UTC
         return self._snapshot
 
 

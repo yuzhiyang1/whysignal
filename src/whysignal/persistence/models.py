@@ -1,6 +1,7 @@
 """WhySignal 的 PostgreSQL 关系模型。"""
 
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -9,6 +10,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Numeric,
     String,
     UniqueConstraint,
     func,
@@ -27,13 +29,7 @@ class MarketObservationRecord(Base):
 
     __tablename__ = "market_observations"
     __table_args__ = (
-        UniqueConstraint(
-            "source",
-            "instrument",
-            "observed_at",
-            "kind",
-            name="uq_market_observation_source_instrument_time_kind",
-        ),
+        UniqueConstraint("idempotency_key", name="uq_market_observation_idempotency_key"),
         CheckConstraint(
             "instrument = 'BTC-USDT-SWAP'",
             name="ck_market_observations_supported_instrument",
@@ -47,7 +43,8 @@ class MarketObservationRecord(Base):
     instrument: Mapped[str] = mapped_column(String(32), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
-    numeric_value: Mapped[float | None] = mapped_column(Float)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    numeric_value: Mapped[Decimal | None] = mapped_column(Numeric(asdecimal=True))
     unit: Mapped[str | None] = mapped_column(String(32))
     snapshot: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(

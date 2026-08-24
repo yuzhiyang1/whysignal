@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from decimal import Decimal
 from hashlib import sha256
 from uuid import UUID
 
@@ -36,13 +37,21 @@ class MarketObservationRepository:
         instrument: str,
         observed_at: datetime,
         kind: str,
-        numeric_value: float | None = None,
+        numeric_value: Decimal | None = None,
         unit: str | None = None,
         snapshot: Mapping[str, JsonValue] | None = None,
     ) -> MarketObservationRecord:
-        """原子写入行情，业务唯一键冲突时返回数据库原记录。"""
+        """原子写入行情；普通观察按窗口去重，gap 按类别和端点去重。"""
         _require_supported_instrument(instrument)
         _require_utc(observed_at, "observed_at")
+        requested_snapshot = dict(snapshot or {})
+        idempotency_key = _market_observation_idempotency_key(
+            source=source,
+            instrument=instrument,
+            observed_at=observed_at,
+            kind=kind,
+            snapshot=requested_snapshot,
+        )
         statement = (
             insert(MarketObservationRecord)
             .values(
@@ -50,9 +59,10 @@ class MarketObservationRepository:
                 instrument=instrument,
                 observed_at=observed_at,
                 kind=kind,
+                idempotency_key=idempotency_key,
                 numeric_value=numeric_value,
                 unit=unit,
-                snapshot=dict(snapshot or {}),
+                snapshot=requested_snapshot,
             )
             .on_conflict_do_nothing()
             .returning(MarketObservationRecord)
@@ -63,15 +73,33 @@ class MarketObservationRepository:
 
         existing = await self._session.scalar(
             select(MarketObservationRecord).where(
-                MarketObservationRecord.source == source,
-                MarketObservationRecord.instrument == instrument,
-                MarketObservationRecord.observed_at == observed_at,
-                MarketObservationRecord.kind == kind,
+                MarketObservationRecord.idempotency_key == idempotency_key,
             )
         )
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("行情幂等冲突后未找到原记录")
         return existing
+
+
+def _market_observation_idempotency_key(
+    *,
+    source: str,
+    instrument: str,
+    observed_at: datetime,
+    kind: str,
+    snapshot: Mapping[str, JsonValue],
+) -> str:
+    """生成稳定 observation 键；gap 额外区分类别和失败端点。"""
+    parts = [source, instrument, observed_at.isoformat(), kind]
+    if kind == "COLLECTION_GAP":
+        category = snapshot.get("category")
+        endpoint = snapshot.get("endpoint")
+        if not isinstance(category, str) or not category.strip():
+            raise ValueError("COLLECTION_GAP 必须包含非空 category")
+        if endpoint is not None and not isinstance(endpoint, str):
+            raise ValueError("COLLECTION_GAP endpoint 必须是字符串或 null")
+        parts.extend((category, endpoint or ""))
+    return sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
 class UserFeedbackRepository:

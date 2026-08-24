@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 import pytest_asyncio
@@ -150,7 +151,7 @@ async def test_market_observation_repository_deduplicates_source_window(
             instrument="BTC-USDT-SWAP",
             observed_at=observed_at,
             kind="OPEN_INTEREST",
-            numeric_value=100.0,
+            numeric_value=Decimal("100.000000000000000001"),
             unit="BTC",
         )
         await first_session.commit()
@@ -161,7 +162,7 @@ async def test_market_observation_repository_deduplicates_source_window(
             instrument="BTC-USDT-SWAP",
             observed_at=observed_at,
             kind="OPEN_INTEREST",
-            numeric_value=101.0,
+            numeric_value=Decimal("101.000000000000000001"),
             unit="BTC",
         )
         await second_session.commit()
@@ -170,7 +171,61 @@ async def test_market_observation_repository_deduplicates_source_window(
         )
 
     assert duplicate.id == first.id
+    assert duplicate.numeric_value == Decimal("100.000000000000000001")
+    assert isinstance(duplicate.numeric_value, Decimal)
     assert row_count == 1
+
+
+@pytest.mark.asyncio
+async def test_market_observation_repository_keeps_distinct_gap_categories_and_endpoints(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """同一周期的不同缺口语义必须分开审计，完全相同的失败重试才去重。"""
+    observed_at = datetime(2026, 8, 24, 2, 1, tzinfo=UTC)
+
+    async with session_factory() as session:
+        repository = MarketObservationRepository(session)
+        missing_ticker = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "OKX_EMPTY_DATA", "endpoint": "/api/v5/market/ticker"},
+        )
+        malformed_ticker = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "OKX_INVALID_JSON", "endpoint": "/api/v5/market/ticker"},
+        )
+        missing_funding = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "OKX_EMPTY_DATA", "endpoint": "/api/v5/public/funding-rate"},
+        )
+        duplicate_missing_ticker = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={
+                "category": "OKX_EMPTY_DATA",
+                "endpoint": "/api/v5/market/ticker",
+                "reason": "同一失败重试不应制造第二条 gap",
+            },
+        )
+        await session.commit()
+        row_count = await session.scalar(
+            select(func.count()).select_from(MarketObservationRecord)
+        )
+
+    assert missing_ticker.id != malformed_ticker.id
+    assert missing_ticker.id != missing_funding.id
+    assert duplicate_missing_ticker.id == missing_ticker.id
+    assert row_count == 3
 
 
 @pytest.mark.asyncio

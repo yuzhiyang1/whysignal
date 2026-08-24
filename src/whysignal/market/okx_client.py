@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -16,11 +17,26 @@ from whysignal.market.models import (
 )
 
 OKX_PUBLIC_API_BASE_URL = "https://www.okx.com"
-_TICKER_PATH = "/api/v5/market/ticker"
-_OPEN_INTEREST_PATH = "/api/v5/public/open-interest"
-_FUNDING_RATE_PATH = "/api/v5/public/funding-rate"
-_ALLOWED_PATHS = frozenset({_TICKER_PATH, _OPEN_INTEREST_PATH, _FUNDING_RATE_PATH})
 Sleep = Callable[[float], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class _EndpointTemplate:
+    """不可变的 OKX 请求模板，禁止调用方传入 path 或 query。"""
+
+    path: str
+    query: tuple[tuple[str, str], ...]
+
+
+_TICKER = _EndpointTemplate("/api/v5/market/ticker", (("instId", SUPPORTED_INSTRUMENT),))
+_OPEN_INTEREST = _EndpointTemplate(
+    "/api/v5/public/open-interest",
+    (("instType", "SWAP"), ("instId", SUPPORTED_INSTRUMENT)),
+)
+_FUNDING_RATE = _EndpointTemplate(
+    "/api/v5/public/funding-rate", (("instId", SUPPORTED_INSTRUMENT),)
+)
+_ALLOWED_ENDPOINTS = frozenset({_TICKER, _OPEN_INTEREST, _FUNDING_RATE})
 
 
 class OkxPublicMarketClient:
@@ -73,30 +89,28 @@ class OkxPublicMarketClient:
         """读取三条固定端点并规范化成同一采集周期的完整快照。"""
         _require_supported_instrument(instrument)
         _require_utc(as_of, "as_of")
-        ticker = await self._get_success_data(_TICKER_PATH, {"instId": instrument})
-        open_interest = await self._get_success_data(
-            _OPEN_INTEREST_PATH, {"instType": "SWAP", "instId": instrument}
-        )
-        funding = await self._get_success_data(_FUNDING_RATE_PATH, {"instId": instrument})
+        ticker = await self._get_success_data(_TICKER)
+        open_interest = await self._get_success_data(_OPEN_INTEREST)
+        funding = await self._get_success_data(_FUNDING_RATE)
         return MarketSnapshot(
             instrument=instrument,
-            price=_decimal(ticker, "last", _TICKER_PATH),
-            volume_24h=_decimal(ticker, "vol24h", _TICKER_PATH),
-            open_interest=_decimal(open_interest, "oi", _OPEN_INTEREST_PATH),
-            funding_rate=_decimal(funding, "fundingRate", _FUNDING_RATE_PATH),
-            price_observed_at=_timestamp(ticker, _TICKER_PATH),
-            open_interest_observed_at=_timestamp(open_interest, _OPEN_INTEREST_PATH),
-            funding_observed_at=_timestamp(funding, _FUNDING_RATE_PATH),
+            price=_decimal(ticker, "last", _TICKER.path),
+            volume_24h=_decimal(ticker, "vol24h", _TICKER.path),
+            open_interest=_decimal(open_interest, "oi", _OPEN_INTEREST.path),
+            funding_rate=_decimal(funding, "fundingRate", _FUNDING_RATE.path),
+            price_observed_at=_timestamp(ticker, _TICKER.path),
+            open_interest_observed_at=_timestamp(open_interest, _OPEN_INTEREST.path),
+            funding_observed_at=_timestamp(funding, _FUNDING_RATE.path),
         )
 
-    async def _get_success_data(self, path: str, params: Mapping[str, str]) -> Mapping[str, object]:
+    async def _get_success_data(self, endpoint: _EndpointTemplate) -> Mapping[str, object]:
         """请求 allowlist 端点，并在瞬态错误后执行有上限的指数退避。"""
-        if path not in _ALLOWED_PATHS:  # pragma: no cover - 私有常量被错误修改时的防线
-            raise RuntimeError("拒绝访问未列入 allowlist 的 OKX 端点")
+        request = self._client.build_request("GET", endpoint.path, params=endpoint.query)
+        _require_exact_allowed_request(request, endpoint)
         last_reason = "unknown"
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = await self._client.get(path, params=params)
+                response = await self._client.send(request)
             except (httpx.TimeoutException, httpx.TransportError) as error:
                 last_reason = type(error).__name__
             else:
@@ -106,17 +120,39 @@ class OkxPublicMarketClient:
                     raise OkxRequestError(
                         f"OKX HTTP 请求失败：{response.status_code}",
                         category="OKX_HTTP_ERROR",
-                        endpoint=path,
+                        endpoint=endpoint.path,
                     )
                 else:
-                    return _extract_record(response.json(), path)
+                    try:
+                        payload: object = response.json()
+                    except ValueError as error:
+                        raise OkxPayloadError(
+                            "OKX 2xx 响应不是合法 JSON",
+                            category="OKX_INVALID_JSON",
+                            endpoint=endpoint.path,
+                        ) from error
+                    return _extract_record(payload, endpoint.path)
             if attempt < self._max_attempts:
                 await self._sleep(self._backoff_seconds * (2 ** (attempt - 1)))
         raise OkxRequestError(
             f"OKX 请求在 {self._max_attempts} 次尝试后失败：{last_reason}",
             category="OKX_RETRY_EXHAUSTED",
-            endpoint=path,
+            endpoint=endpoint.path,
         )
+
+
+def _require_exact_allowed_request(request: httpx.Request, endpoint: _EndpointTemplate) -> None:
+    """发送前校验 host、path 和 query 与不可变 allowlist 模板完全一致。"""
+    if endpoint not in _ALLOWED_ENDPOINTS:
+        raise RuntimeError("拒绝访问未列入 allowlist 的 OKX 端点")
+    if (
+        request.method != "GET"
+        or request.url.scheme != "https"
+        or request.url.host != "www.okx.com"
+        or request.url.path != endpoint.path
+        or list(request.url.params.multi_items()) != list(endpoint.query)
+    ):
+        raise RuntimeError("OKX 请求不匹配固定 allowlist 模板")
 
 
 def _extract_record(payload: object, endpoint: str) -> Mapping[str, object]:

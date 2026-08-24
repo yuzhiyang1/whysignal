@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import datetime
+from decimal import Decimal
 from typing import Protocol
 
 from whysignal.evidence.models import JsonValue
@@ -25,7 +26,7 @@ class MarketObservationWriter(Protocol):
         instrument: str,
         observed_at: datetime,
         kind: str,
-        numeric_value: float | None = None,
+        numeric_value: Decimal | None = None,
         unit: str | None = None,
         snapshot: Mapping[str, JsonValue] | None = None,
     ) -> object:

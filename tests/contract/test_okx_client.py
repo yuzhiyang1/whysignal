@@ -40,6 +40,34 @@ async def test_fetch_snapshot_normalizes_okx_document_shape_to_decimal_and_utc()
 
 
 @pytest.mark.asyncio
+async def test_public_requests_use_exact_host_path_and_query_templates() -> None:
+    """三个请求必须严格匹配固定 host、path 和 query，不能附带任意参数。"""
+    requests: list[httpx.URL] = []
+    responses = {
+        "/api/v5/market/ticker": _fixture("ticker.json"),
+        "/api/v5/public/open-interest": _fixture("open_interest.json"),
+        "/api/v5/public/funding-rate": _fixture("funding_rate.json"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url)
+        return httpx.Response(200, json=responses[request.url.path])
+
+    async with OkxPublicMarketClient(transport=httpx.MockTransport(handler)) as client:
+        await client.fetch_snapshot("BTC-USDT-SWAP", AS_OF)
+        with pytest.raises(TypeError):
+            await client._get_success_data(  # type: ignore[attr-defined]
+                "/api/v5/market/ticker", {"instId": "BTC-USDT-SWAP", "extra": "blocked"}
+            )
+
+    assert [str(url) for url in requests] == [
+        "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP",
+        "https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP",
+        "https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_okx_business_error_is_classified_without_retrying() -> None:
     """OKX code 非零是业务响应错误，不应被误判为可重试网络故障。"""
     calls = 0
@@ -79,6 +107,20 @@ async def test_empty_data_and_wrong_instrument_are_classified_payload_errors() -
 
     assert empty_error.value.category == "OKX_EMPTY_DATA"
     assert instrument_error.value.category == "OKX_INSTRUMENT_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_2xx_html_body_is_classified_as_invalid_json_payload() -> None:
+    """HTTP 200 的 HTML 或畸形 JSON 也必须归类为载荷错误，不能泄漏解码异常。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html><body>upstream error</body></html>")
+
+    async with OkxPublicMarketClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(OkxPayloadError, match="不是合法 JSON") as raised:
+            await client.fetch_snapshot("BTC-USDT-SWAP", AS_OF)
+
+    assert raised.value.category == "OKX_INVALID_JSON"
+    assert raised.value.endpoint == "/api/v5/market/ticker"
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,7 @@ class MarketCollector:
         *,
         max_timestamp_skew_seconds: float = 5.0,
         max_staleness_seconds: float = 30.0,
+        max_clock_skew_seconds: float = 1.0,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         """配置同周期最大偏差和相对采集时刻的最大陈旧秒数。"""
@@ -41,33 +42,39 @@ class MarketCollector:
             raise ValueError("max_timestamp_skew_seconds 不能为负数")
         if max_staleness_seconds < 0:
             raise ValueError("max_staleness_seconds 不能为负数")
+        if max_clock_skew_seconds < 0:
+            raise ValueError("max_clock_skew_seconds 不能为负数")
         self._data_port = data_port
         self._observation_writer = observation_writer
         self._max_timestamp_skew_seconds = max_timestamp_skew_seconds
         self._max_staleness_seconds = max_staleness_seconds
+        self._max_clock_skew_seconds = max_clock_skew_seconds
         self._clock = clock or (lambda: datetime.now(UTC))
 
     async def collect(self, as_of: datetime | None = None) -> MarketSnapshot:
         """采集完整快照；任一读取、完整性或时效性失败都会记录 gap 并抛错。"""
-        collected_at = as_of or self._clock()
-        _require_utc(collected_at, "as_of")
+        cycle_started_at = as_of or self._clock()
+        _require_utc(cycle_started_at, "as_of")
         try:
-            snapshot = await self._data_port.fetch_snapshot(SUPPORTED_INSTRUMENT, collected_at)
+            snapshot = await self._data_port.fetch_snapshot(SUPPORTED_INSTRUMENT, cycle_started_at)
+            validation_completed_at = self._clock()
+            _require_utc(validation_completed_at, "validation_completed_at")
             _validate_snapshot(
                 snapshot,
-                as_of=collected_at,
+                validation_completed_at=validation_completed_at,
                 max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
                 max_staleness_seconds=self._max_staleness_seconds,
+                max_clock_skew_seconds=self._max_clock_skew_seconds,
             )
         except MarketCollectionFailed as error:
-            await self._record_gap(collected_at, error.category, error.details)
+            await self._record_gap(cycle_started_at, error.category, error.details)
             raise
         except MarketDataError as error:
             details: dict[str, JsonValue] = {
                 "reason": str(error),
                 "endpoint": error.endpoint,
             }
-            await self._record_gap(collected_at, error.category, details)
+            await self._record_gap(cycle_started_at, error.category, details)
             raise MarketCollectionFailed(error.category, str(error)) from error
 
         await self._persist_snapshot(snapshot)
@@ -88,8 +95,7 @@ class MarketCollector:
                 instrument=snapshot.instrument,
                 observed_at=observed_at,
                 kind=kind,
-                # Task 3 既有列是 Float；精确 Decimal 同时以字符串留在 JSON 快照供审计。
-                numeric_value=float(value),
+                numeric_value=value,
                 unit=unit,
                 snapshot={"decimal_value": str(value)},
             )
@@ -113,11 +119,12 @@ class MarketCollector:
 def _validate_snapshot(
     snapshot: MarketSnapshot,
     *,
-    as_of: datetime,
+    validation_completed_at: datetime,
     max_timestamp_skew_seconds: float,
     max_staleness_seconds: float,
+    max_clock_skew_seconds: float,
 ) -> None:
-    """验证字段完整、三端点时间同周期且全部相对采集时间新鲜。"""
+    """验证字段完整、同周期，并相对请求完成时刻检查新鲜度与时钟偏差。"""
     missing_fields = snapshot.missing_fields()
     if missing_fields:
         raise MarketCollectionFailed(
@@ -134,12 +141,15 @@ def _validate_snapshot(
             details={"timestamp_skew_seconds": skew_seconds},
         )
     for observed_at in timestamps:
-        age_seconds = (as_of - observed_at).total_seconds()
-        if age_seconds < 0:
+        age_seconds = (validation_completed_at - observed_at).total_seconds()
+        if age_seconds < -max_clock_skew_seconds:
             raise MarketCollectionFailed(
                 "FUTURE_DATA",
                 f"observed_at={observed_at.isoformat()}",
-                details={"observed_at": observed_at.isoformat()},
+                details={
+                    "observed_at": observed_at.isoformat(),
+                    "validation_completed_at": validation_completed_at.isoformat(),
+                },
             )
         if age_seconds > max_staleness_seconds:
             raise MarketCollectionFailed(
