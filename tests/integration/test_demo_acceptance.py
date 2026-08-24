@@ -76,13 +76,18 @@ async def empty_migrated_database() -> AsyncIterator[str]:
 
 
 @pytest.mark.asyncio
-async def test_demo_is_reproducible_queryable_and_read_only_after_adapter_restart(
+async def test_readme_order_replays_before_long_lived_app_then_serves_lineage(
     empty_migrated_database: str,
     tmp_path: Path,
 ) -> None:
-    """真实回放、HTTP 查询、反馈与 Semantica 重启共同构成演示验收。"""
+    """真实回放退出后再启动长驻 app，依据查询与反馈才可稳定工作。"""
     database_url = empty_migrated_database
     semantica_root = tmp_path / "semantica"
+    # 负例故意先构造 adapter；外部进程随后写入的决策状态不会热加载。
+    stale_evidence = SemanticaAdapter(
+        semantica_root / "provenance.db",
+        semantica_root / "agent_state",
+    )
     completed = await _run_process(
         sys.executable,
         "-m",
@@ -107,15 +112,33 @@ async def test_demo_is_reproducible_queryable_and_read_only_after_adapter_restar
         # notification_count 表示调查曾产出 NOTIFIED；事后窗口到期后状态继续推进为 EVALUATED。
         assert signal.status == "EVALUATED"
 
-        # 新建 adapter 模拟 API 进程重启，只允许从持久化文件恢复依据。
-        restarted_evidence = SemanticaAdapter(
-            semantica_root / "provenance.db",
-            semantica_root / "agent_state",
-        )
         settings = Settings(
             cursor_secret=_CURSOR_SECRET,
             database_url=database_url,
             semantica_path=semantica_root,
+        )
+        stale_app = create_app(
+            settings,
+            dependencies=AppDependencies(
+                session_factory=session_factory,
+                evidence_port=stale_evidence,
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=stale_app),
+            base_url="http://acceptance",
+        ) as client:
+            stale_lineage = await client.get(f"/api/signals/{signal.id}/evidence")
+        assert stale_lineage.status_code == 409
+        assert stale_lineage.json()["detail"]["code"] in {
+            "EVIDENCE_INTEGRITY_FAILED",
+            "EVIDENCE_UNAVAILABLE",
+        }
+
+        # README 的正确顺序在 replay 子进程退出后才构造长驻 adapter/app。
+        restarted_evidence = SemanticaAdapter(
+            semantica_root / "provenance.db",
+            semantica_root / "agent_state",
         )
         app = create_app(
             settings,

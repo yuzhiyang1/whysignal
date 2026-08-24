@@ -33,6 +33,8 @@ flowchart LR
 
 容器职责明确：`postgres` 使用 named volume；`api` 启动前显式执行 `alembic upgrade head`，迁移失败就不启动 Uvicorn；`web` 由非 root Nginx 提供静态文件并把 `/api/` 反代到健康的 API。API 等待 PostgreSQL healthy，Web 等待 API healthy，但启动顺序不被当作迁移成功。
 
+线上 scheduler、行情采集和 HTTP API 由同一个 FastAPI lifespan 组装，共享同一个 `SemanticaAdapter`。v0.1 不承诺长驻进程热加载另一个进程写入的 ContextGraph/FAISS 状态：演示必须在启动 API 前完成 replay；如果在 API 运行期间由外部进程执行 `replay-demo`，外部运行 `replay-demo` 后必须重启 API。
+
 ## 五分钟演示（PowerShell）
 
 需要 Docker Engine 与 Compose v2。首次启动先创建持久化绑定目标；这样 Docker 不会把缺失的 `provenance.db` 错建成目录。
@@ -48,17 +50,36 @@ Set-Content -LiteralPath .compose.env -Value $content -Encoding utf8
 New-Item -ItemType Directory -Force data/semantica/agent_state | Out-Null
 New-Item -ItemType File -Force data/semantica/provenance.db | Out-Null
 docker compose --env-file .compose.env config
-docker compose --env-file .compose.env up --build -d
-docker compose --env-file .compose.env exec api uv run python -m whysignal.main replay-demo
+docker compose --env-file .compose.env build api web
+docker compose --env-file .compose.env up -d --wait postgres
+docker compose --env-file .compose.env run --rm --no-deps api sh -c "uv run alembic upgrade head && uv run python -m whysignal.main replay-demo"
+docker compose --env-file .compose.env up -d --wait api web
 docker compose --env-file .compose.env ps
+$signals = Invoke-RestMethod http://localhost:8080/api/signals
+if (-not $signals.items) { throw "演示信号未导入" }
+$signalId = $signals.items[0].id
+$evidence = Invoke-RestMethod "http://localhost:8080/api/signals/$signalId/evidence"
+if (-not $evidence.integrity.valid) { throw "依据链完整性校验失败" }
+$evidence.root_ref.entity_id
 Start-Process http://localhost:8080
 ```
+
+`up -d --wait postgres` 先等待数据库 healthy。随后的一次性 `compose run` 会覆盖镜像默认 CMD，只执行 migration 和 replay，完成后退出，不会提前启动 Uvicorn；它与后续 API 使用同一个 `DATABASE_URL` 和两组 Semantica bind mount。最后才启动 API/Web，因此 API 构造 adapter 时能恢复已导入状态。`Invoke-RestMethod` 对非 2xx 会报错，上面的探针同时确认列表可解析且 evidence endpoint 返回完整 lineage。
 
 `replay-demo` 的标准输出是一个 JSON 报告；Semantica 的索引进度只写入标准错误。打开 Web 后可看到一条最终为 `EVALUATED` 的信号，展开依据链并提交“有价值 / 噪声 / 解释错误”反馈。
 
 这里的“站内通知”不是单独的 inbox 表：调查产出 `NOTIFIED` 信号后，它立即可由 `/api/signals` 和 Web 列表查询；回放报告中的 `notification_count` 定义为 `NOTIFIED_DECISION_COUNT`。合成事后窗口到期后，同一信号会继续推进为 `EVALUATED`。未配置飞书不影响站内查询。
 
-Linux 主机若当前 UID/GID 不是 1000，在启动前设置 `HOST_UID=$(id -u)` 与 `HOST_GID=$(id -g)`；Compose 会让 API 仍以非 root 的宿主身份写入两个 bind mount。不要把宿主目录改成全局可写。
+Linux 主机在同一个 shell 先执行以下命令，再运行上面的 Compose 命令；shell 环境变量优先于 `.compose.env` 中的 1000 默认值：
+
+```bash
+export HOST_UID=$(id -u)
+export HOST_GID=$(id -g)
+```
+
+Compose 会让 API 以宿主的非 root 身份写入两个 bind mount。镜像只把 `/app/data/semantica` 父目录设为可写，使 SQLite 能创建 WAL/SHM；整个 `/app` 仍不可写，不要把宿主数据目录改成全局可写。
+
+`--env-file .compose.env` 只负责 Compose 变量插值；该文件不会整体挂载或注入 API，只有 `compose.yaml` 的 `api.environment` 白名单字段会进入长驻进程。Compose 的 migration、replay 和 API 始终只收到同一个 `DATABASE_URL=.../whysignal`，不会注入 `WHYSIGNAL_TEST_DATABASE_URL`。
 
 ## 合成回放与真实 OKX 公共数据的边界
 
@@ -89,7 +110,7 @@ FAISS 中保存的是由内容哈希生成的 32 维可恢复指纹，不是语�
 
 ## 可选飞书通知
 
-在 `.env` 中设置 `FEISHU_WEBHOOK_URL` 后，只有 `NOTIFIED` 信号才会尝试投递。配置只接受飞书或 Lark 官方固定 HTTPS webhook host；URL query、fragment、用户信息和非官方 host 都会被拒绝。
+Compose 请在 `.compose.env` 中设置 `FEISHU_WEBHOOK_URL`；本地非 Docker 运行请在 `.env` 中设置。只有 `NOTIFIED` 信号才会尝试投递。配置只接受飞书或 Lark 官方固定 HTTPS webhook host；URL query、fragment、用户信息和非官方 host 都会被拒绝。
 
 ```dotenv
 FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/your-token

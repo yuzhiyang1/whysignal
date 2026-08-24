@@ -10,6 +10,18 @@
 
 Task 10 的代码、容器定义、CI、可复现 README 和真实端到端 acceptance 已完成。本机没有 Docker CLI，因此镜像构建、`docker compose config`、Compose 启动和容器重启验收没有执行，状态明确为“待 Docker 环境验证”。没有把静态 YAML 解析写成 Compose 已通过。
 
+## Fix round 1（基于 `40aad4f`）
+
+Reviewer 提出的 2 个 Critical、1 个 Important 和 1 个 Minor 已按 ledger 裁决修复：
+
+1. 长驻 API 的 Compose environment 已彻底移除 `WHYSIGNAL_TEST_DATABASE_URL`。migration、replay 和 runtime 只使用同一个 `DATABASE_URL=.../whysignal`；测试 URL 只在 CI migration/pytest step 和 acceptance 测试进程中显式注入。
+2. README 演示顺序改为 PostgreSQL healthy → 一次性 migration + replay → 启动长驻 API/Web → HTTP evidence 探针。`compose run` 覆盖镜像 CMD，完成后退出，不会提前启动 Uvicorn。
+3. Acceptance 增加 stale adapter 负例：先构造 adapter、再由外部 replay 写状态时 evidence API 返回 409；replay 退出后新建的长驻 adapter 返回 200。README 明确外部 replay 后必须重启 API。
+4. Compose 仍以 `HOST_UID/HOST_GID` 的任意非 root 宿主身份运行；镜像只把 `/app/data/semantica` 父目录设为 mode 0777，供 SQLite 创建 WAL/SHM，没有放宽整个 `/app`。
+5. 飞书配置口径统一：Compose 使用 `.compose.env`，本地非 Docker 可使用 `.env`；README 明确 `--env-file` 只负责 Compose 插值。
+
+本轮先新增 4 个 packaging contract，初始结果为 `4 failed`，分别命中上述 Compose 测试库污染、README 顺序、目录权限和配置口径；修复后为 `4 passed`。
+
 ## RED / GREEN
 
 ### RED
@@ -32,7 +44,7 @@ JSONDecodeError: Expecting value: line 1 column 1
 
 ```text
 uv run pytest tests/integration/test_demo_acceptance.py -q
-1 passed in 25.62s
+1 passed in 35.04s
 ```
 
 ## E2E 层级
@@ -47,8 +59,10 @@ Acceptance 不是单元 mock 拼装，实际跨越：
 6. 真实 Semantica 0.6.5 SQLite、ContextGraph 与 FAISS 状态；
 7. FastAPI + HTTPX ASGITransport 的公开 API；
 8. 信号列表/详情/依据查询、反馈写入；
-9. 两次重新构造 `SemanticaAdapter` 后，通过 HTTP 再读同一 lineage；
-10. OpenAPI 全路径审计，确认没有 `order`、`trade`、`withdraw` 路径。
+9. replay 前构造的 stale adapter 通过 HTTP fail closed 为 409；
+10. replay 退出后才构造长驻 adapter/app，HTTP evidence 返回 200；
+11. 再次重新构造 `SemanticaAdapter` 后，通过 HTTP 再读同一 lineage；
+12. OpenAPI 全路径审计，确认没有 `order`、`trade`、`withdraw` 路径。
 
 这里的站内通知按当前领域定义为“产生 `NOTIFIED` 决策后由 `/api/signals` 和 Web 查询”，没有虚构独立 inbox。完整回放在事后窗口到期后把状态继续推进到 `EVALUATED`，报告仍保留 `NOTIFIED_DECISION_COUNT=1`。
 
@@ -59,7 +73,7 @@ Acceptance 不是单元 mock 拼装，实际跨越：
 - API healthcheck：访问 `/api/health`。
 - Web：Node 22 + pnpm 10.28.2 构建，非 root Nginx 生产服务，`/api/` 真实反代到 `api:8000`，不是 Vite dev server。
 - Compose：PostgreSQL named volume；Semantica `provenance.db` 与 `agent_state/` 分别 bind mount；Web 只等待 API healthy，API 只等待 PostgreSQL healthy。
-- 权限：API 默认为 UID/GID 1000，也允许通过 `HOST_UID/HOST_GID` 映射宿主非 root 身份；README 要求预先创建文件与目录，避免文件挂载被 Docker 错建成目录。
+- 权限：API 默认为 UID/GID 1000，也允许通过 `HOST_UID/HOST_GID` 映射任意宿主非 root 身份；只放宽 `/app/data/semantica` 父目录，供 SQLite 创建 WAL/SHM，README 要求预先创建 bind file 与 agent state 目录。
 - 密钥：Compose 不含生产 secret 默认值；`.compose.env.example` 的数据库密码和 `CURSOR_SECRET` 为空，README 使用 `secrets.token_urlsafe` 生成。
 - `.dockerignore` 排除 `.env`、本地数据库、Semantica agent state、venv、缓存、coverage、node_modules、dist、私钥和 secret 文件。
 
@@ -78,7 +92,7 @@ DOCKER_ERROR: The term 'docker' is not recognized ...
 - API 容器重启后的 Semantica contract
 - Nginx 反代的真实浏览器访问
 
-补充静态检查只证明 `compose.yaml` 是可解析 YAML，输出为 `compose YAML parsed: postgres,api,web`，不等同 Compose schema 验证。CI 已加入 `docker compose config --quiet`，但该 workflow 尚未在本次本机执行。
+补充静态检查只证明 `compose.yaml` 是可解析 YAML，最新输出为 `STATIC_COMPOSE_OK services=postgres,api,web runtime_db=DATABASE_URL only`，不等同 Compose schema 验证。4 个 packaging contract 同时锁定 runtime 无测试 URL、README 顺序、bind mount 与 UID 权限、配置文件口径。CI 已加入 `docker compose config --quiet`，但该 workflow 尚未在本次本机执行。
 
 ## CI
 
@@ -91,6 +105,7 @@ DOCKER_ERROR: The term 'docker' is not recognized ...
 - PostgreSQL 17 service，映射本机 55432 并创建 `whysignal_test`；
 - checkout、setup-uv、pnpm/action-setup、setup-node 全部固定到本次查询到的 tag commit SHA；
 - 在 pytest 前显式执行空库 `uv run alembic upgrade head`；
+- `WHYSIGNAL_TEST_DATABASE_URL` 只存在于 migration 和 pytest 两个 step 的局部 environment，不会进入 Compose API runtime；
 - dev dependency 已包含 `pytest-cov`。
 
 CI 命令顺序符合 brief：
@@ -125,7 +140,7 @@ uv run mypy src
 Success: no issues found in 51 source files
 
 uv run pytest --cov=whysignal --cov-report=term-missing
-246 passed, 2238 warnings in 222.00s
+250 passed, 2238 warnings in 227.48s
 TOTAL 3906 statements, 422 missing, 89% coverage
 ```
 
@@ -163,7 +178,9 @@ pnpm 报告 `msw@2.15.0` build script 被忽略；现有测试与 production bui
 ## README 可复现检查
 
 - 五分钟命令与真实入口 `python -m whysignal.main replay-demo` 一致，`--help` 已确认只有该子命令。
+- 命令顺序由 packaging contract 锁定为 PostgreSQL `--wait` → 一次性 migration/replay → API/Web `--wait`，并以真实 HTTP evidence 请求收尾。
 - Compose 使用独立 `.compose.env`，避免编排变量被严格的 Pydantic `.env` 配置误判为额外输入。
+- 线上 scheduler/collection/API 共享 lifespan 内同一 adapter；外部 replay 不承诺 hot reload，README 要求重启 API。
 - 清楚区分 synthetic replay 与常驻 scheduler 的三个 OKX 公共 GET 端点；没有虚构 `MODE=real`。
 - Mermaid 架构、Semantica 六类依据及具体文件、站内通知定义、可选飞书、UNKNOWN 人工对账、限制和安全声明齐全。
 - 截图位置明确标为“待补真实截图”，没有用设计稿或测试图片伪造运行证据。

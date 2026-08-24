@@ -37,7 +37,8 @@ WORKDIR /app
 COPY --from=builder --chown=whysignal:whysignal /app /app
 RUN mkdir -p /app/data/semantica/agent_state \
     && touch /app/data/semantica/provenance.db \
-    && chown -R whysignal:whysignal /app/data/semantica
+    && chown -R whysignal:whysignal /app/data/semantica \
+    && chmod 0777 /app/data/semantica
 
 USER whysignal
 EXPOSE 8000

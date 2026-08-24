@@ -28,7 +28,6 @@ services:
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-whysignal}:${POSTGRES_PASSWORD:?请在 .compose.env 中设置 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-whysignal}
-      WHYSIGNAL_TEST_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-whysignal}:${POSTGRES_PASSWORD:?请在 .compose.env 中设置 POSTGRES_PASSWORD}@postgres:5432/whysignal_test
       MODE: demo
       MODEL_BASE_URL: ${MODEL_BASE_URL:-https://api.openai.com/v1}
       MODEL_NAME: ${MODEL_NAME:-gpt-4.1-mini}
