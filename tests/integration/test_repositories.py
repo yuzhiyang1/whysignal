@@ -7,6 +7,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from whysignal.persistence.models import (
@@ -17,6 +18,7 @@ from whysignal.persistence.models import (
 )
 from whysignal.persistence.repositories import (
     MarketObservationRepository,
+    NotificationIdempotencyConflict,
     NotificationRepository,
     SignalRepository,
     UserFeedbackRepository,
@@ -365,3 +367,248 @@ async def test_session_remains_usable_after_idempotency_conflict(
     assert duplicate.id == original.id
     assert count_after_commit == 1
     assert loaded_after_rollback is not None
+
+
+@pytest.mark.asyncio
+async def test_partial_unique_index_rejects_distinct_success_keys_only(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """部分唯一索引必须独立于全局幂等键约束成功通知。"""
+    async with session_factory() as signal_session:
+        signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 8, 0, tzinfo=UTC))
+        )
+        await signal_session.commit()
+
+    async with session_factory() as seed_session:
+        seed_session.add_all(
+            [
+                NotificationAttemptRecord(
+                    signal_id=signal.id,
+                    channel="FEISHU",
+                    status="FAILED",
+                    idempotency_key="raw-failed-key-1",
+                    error_message="timeout",
+                    response_snapshot={},
+                ),
+                NotificationAttemptRecord(
+                    signal_id=signal.id,
+                    channel="FEISHU",
+                    status="FAILED",
+                    idempotency_key="raw-failed-key-2",
+                    error_message="rate limited",
+                    response_snapshot={},
+                ),
+                NotificationAttemptRecord(
+                    signal_id=signal.id,
+                    channel="FEISHU",
+                    status="SUCCEEDED",
+                    idempotency_key="raw-success-key-1",
+                    provider_message_id="om_raw_1",
+                    response_snapshot={},
+                ),
+            ]
+        )
+        await seed_session.commit()
+
+    async with session_factory() as conflict_session:
+        conflict_session.add(
+            NotificationAttemptRecord(
+                signal_id=signal.id,
+                channel="FEISHU",
+                status="SUCCEEDED",
+                idempotency_key="raw-success-key-2",
+                provider_message_id="om_raw_2",
+                response_snapshot={},
+            )
+        )
+        with pytest.raises(IntegrityError, match="uq_notification_success_per_channel"):
+            await conflict_session.commit()
+        await conflict_session.rollback()
+
+    async with session_factory() as query_session:
+        failed_count = await query_session.scalar(
+            select(func.count()).select_from(NotificationAttemptRecord).where(
+                NotificationAttemptRecord.status == "FAILED"
+            )
+        )
+        success_count = await query_session.scalar(
+            select(func.count()).select_from(NotificationAttemptRecord).where(
+                NotificationAttemptRecord.status == "SUCCEEDED"
+            )
+        )
+
+    assert failed_count == 2
+    assert success_count == 1
+
+
+@pytest.mark.asyncio
+async def test_failure_key_cannot_be_reused_for_another_signal(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """失败通知幂等键不能跨信号静默返回旧记录。"""
+    async with session_factory() as signal_session:
+        first_signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 9, 0, tzinfo=UTC))
+        )
+        second_signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 9, 5, tzinfo=UTC))
+        )
+        await signal_session.commit()
+
+    async with session_factory() as session:
+        repository = NotificationRepository(session)
+        await repository.record_failure(
+            signal_id=first_signal.id,
+            channel=NotificationChannel.FEISHU,
+            idempotency_key="reused-across-signals",
+            error_message="timeout",
+            response_snapshot={"code": 504},
+        )
+
+        with pytest.raises(NotificationIdempotencyConflict, match="signal_id"):
+            await repository.record_failure(
+                signal_id=second_signal.id,
+                channel=NotificationChannel.FEISHU,
+                idempotency_key="reused-across-signals",
+                error_message="timeout",
+                response_snapshot={"code": 504},
+            )
+
+
+@pytest.mark.asyncio
+async def test_failure_key_cannot_be_reused_for_another_channel(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """失败通知幂等键不能跨渠道静默返回旧记录。"""
+    async with session_factory() as signal_session:
+        signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 10, 0, tzinfo=UTC))
+        )
+        await signal_session.commit()
+
+    async with session_factory() as session:
+        repository = NotificationRepository(session)
+        await repository.record_failure(
+            signal_id=signal.id,
+            channel=NotificationChannel.FEISHU,
+            idempotency_key="reused-across-channels",
+            error_message="timeout",
+            response_snapshot={"code": 504},
+        )
+
+        with pytest.raises(NotificationIdempotencyConflict, match="channel"):
+            await repository.record_failure(
+                signal_id=signal.id,
+                channel=NotificationChannel.WEB,
+                idempotency_key="reused-across-channels",
+                error_message="timeout",
+                response_snapshot={"code": 504},
+            )
+
+
+@pytest.mark.asyncio
+async def test_failure_key_cannot_be_reused_across_status(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """成功通知占用的幂等键不能被失败通知复用。"""
+    async with session_factory() as signal_session:
+        signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 11, 0, tzinfo=UTC))
+        )
+        signal_session.add(
+            NotificationAttemptRecord(
+                signal_id=signal.id,
+                channel="FEISHU",
+                status="SUCCEEDED",
+                idempotency_key="reused-across-status",
+                provider_message_id="om_existing",
+                response_snapshot={"code": 0},
+            )
+        )
+        await signal_session.commit()
+
+    async with session_factory() as session:
+        with pytest.raises(NotificationIdempotencyConflict, match="status"):
+            await NotificationRepository(session).record_failure(
+                signal_id=signal.id,
+                channel=NotificationChannel.FEISHU,
+                idempotency_key="reused-across-status",
+                error_message="timeout",
+                response_snapshot={"code": 504},
+            )
+
+
+@pytest.mark.parametrize(
+    ("retry_error", "retry_snapshot", "mismatched_field"),
+    [
+        ("rate limited", {"code": 504}, "error_message"),
+        ("timeout", {"code": 429}, "response_snapshot"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failure_key_rejects_payload_mismatch(
+    session_factory: async_sessionmaker[AsyncSession],
+    retry_error: str,
+    retry_snapshot: dict[str, int],
+    mismatched_field: str,
+) -> None:
+    """同一失败幂等键不能代表不同错误载荷。"""
+    async with session_factory() as signal_session:
+        signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 12, 0, tzinfo=UTC))
+        )
+        await signal_session.commit()
+
+    idempotency_key = f"reused-with-{mismatched_field}"
+    async with session_factory() as session:
+        repository = NotificationRepository(session)
+        await repository.record_failure(
+            signal_id=signal.id,
+            channel=NotificationChannel.FEISHU,
+            idempotency_key=idempotency_key,
+            error_message="timeout",
+            response_snapshot={"code": 504},
+        )
+
+        with pytest.raises(NotificationIdempotencyConflict, match=mismatched_field):
+            await repository.record_failure(
+                signal_id=signal.id,
+                channel=NotificationChannel.FEISHU,
+                idempotency_key=idempotency_key,
+                error_message=retry_error,
+                response_snapshot=retry_snapshot,
+            )
+
+
+@pytest.mark.asyncio
+async def test_failure_key_returns_existing_record_for_same_payload(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """同一失败语义的合法重试应返回原记录。"""
+    async with session_factory() as signal_session:
+        signal = await SignalRepository(signal_session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 13, 0, tzinfo=UTC))
+        )
+        await signal_session.commit()
+
+    retry_payload = {
+        "signal_id": signal.id,
+        "channel": NotificationChannel.FEISHU,
+        "idempotency_key": "same-failure-payload",
+        "error_message": "timeout",
+        "response_snapshot": {"code": 504},
+    }
+    async with session_factory() as first_session:
+        first = await NotificationRepository(first_session).record_failure(**retry_payload)
+        await first_session.commit()
+
+    async with session_factory() as second_session:
+        duplicate = await NotificationRepository(second_session).record_failure(**retry_payload)
+        await second_session.commit()
+        row_count = await second_session.scalar(
+            select(func.count()).select_from(NotificationAttemptRecord)
+        )
+
+    assert duplicate.id == first.id
+    assert row_count == 1

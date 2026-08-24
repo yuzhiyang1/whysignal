@@ -19,6 +19,10 @@ from whysignal.persistence.models import (
 from whysignal.signals.models import SignalCandidate, SignalStatus, SuccessfulNotification
 
 
+class NotificationIdempotencyConflict(RuntimeError):
+    """通知幂等键已绑定到不同的业务语义。"""
+
+
 class MarketObservationRepository:
     """按公共行情来源及观察窗口幂等保存市场观察。"""
 
@@ -172,6 +176,7 @@ class NotificationRepository:
             raise ValueError("idempotency_key 不能为空")
         if not error_message.strip():
             raise ValueError("error_message 不能为空")
+        requested_snapshot = dict(response_snapshot or {})
         statement = (
             insert(NotificationAttemptRecord)
             .values(
@@ -180,7 +185,7 @@ class NotificationRepository:
                 status="FAILED",
                 idempotency_key=idempotency_key,
                 error_message=error_message,
-                response_snapshot=dict(response_snapshot or {}),
+                response_snapshot=requested_snapshot,
             )
             .on_conflict_do_nothing()
             .returning(NotificationAttemptRecord)
@@ -196,6 +201,14 @@ class NotificationRepository:
         )
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("失败通知幂等冲突后未找到原记录")
+        _validate_failed_notification_retry(
+            existing,
+            signal_id=signal_id,
+            channel=channel,
+            idempotency_key=idempotency_key,
+            error_message=error_message,
+            response_snapshot=requested_snapshot,
+        )
         return existing
 
     async def record_success(
@@ -249,6 +262,34 @@ def _notification_idempotency_key(notification: SuccessfulNotification) -> str:
     """从信号、渠道和成功结果生成稳定幂等键。"""
     raw_key = f"{notification.signal_id}|{notification.channel}|SUCCEEDED"
     return sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _validate_failed_notification_retry(
+    existing: NotificationAttemptRecord,
+    *,
+    signal_id: UUID,
+    channel: str,
+    idempotency_key: str,
+    error_message: str,
+    response_snapshot: Mapping[str, JsonValue],
+) -> None:
+    """确保同一失败幂等键没有被复用于不同业务语义。"""
+    mismatched_fields = [
+        field_name
+        for field_name, matches in (
+            ("signal_id", existing.signal_id == signal_id),
+            ("channel", existing.channel == channel),
+            ("status", existing.status == "FAILED"),
+            ("error_message", existing.error_message == error_message),
+            ("response_snapshot", existing.response_snapshot == response_snapshot),
+        )
+        if not matches
+    ]
+    if mismatched_fields:
+        fields = ", ".join(mismatched_fields)
+        raise NotificationIdempotencyConflict(
+            f"通知幂等键 {idempotency_key!r} 的业务语义不一致：{fields}"
+        )
 
 
 def _require_supported_instrument(instrument: str) -> None:
