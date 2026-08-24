@@ -169,9 +169,13 @@ class InvestigationAttemptRecord(Base):
     __tablename__ = "investigation_attempts"
     __table_args__ = (
         CheckConstraint(
-            "phase IN ('PREPARED', 'EVIDENCE_READY', 'MODEL_COMPLETED', "
+            "phase IN ('PREPARED', 'CONTEXT_READY', 'EVIDENCE_READY', 'MODEL_COMPLETED', "
             "'DECISION_RECORDED', 'FINALIZED')",
             name="ck_investigation_attempts_phase",
+        ),
+        CheckConstraint(
+            "lease_epoch >= 0",
+            name="ck_investigation_attempts_lease_epoch",
         ),
         CheckConstraint(
             "(lease_owner IS NULL) = (lease_expires_at IS NULL)",
@@ -195,7 +199,10 @@ class InvestigationAttemptRecord(Base):
     validated_result: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     decision_payload: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     decision_ref: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    context_snapshot: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    model_request_snapshot: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_epoch: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error_type: Mapped[str | None] = mapped_column(String(255))
     model_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

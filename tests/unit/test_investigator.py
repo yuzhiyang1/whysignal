@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import cast
 
 import pytest
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from whysignal.agent.models import (
     EvidencePackageItem,
     InvestigationRequest,
     InvestigationResult,
+    ModelInvestigationResult,
 )
 from whysignal.agent.openai_provider import OpenAICompatibleInvestigationProvider
 
@@ -34,6 +36,17 @@ def test_investigation_result_requires_explicit_counter_evidence() -> None:
                 "decision": "INCONCLUSIVE",
             }
         )
+
+
+def test_model_schema_has_no_free_text_output_fields() -> None:
+    """模型结构化输出只能选择引用、decision 与 confidence，不能编写展示事实。"""
+    assert set(ModelInvestigationResult.model_fields) == {
+        "confirmed_facts",
+        "supporting_evidence",
+        "counter_evidence",
+        "confidence",
+        "decision",
+    }
 
 
 def test_result_rejects_reference_outside_allowlist_package() -> None:
@@ -70,12 +83,26 @@ def test_result_rejects_fabricated_future_outcome_as_current_fact() -> None:
 
 @pytest.mark.parametrize(
     "forbidden",
-    ["买入", "卖出", "稳赚", "买 入", "profit is guaranteed", "买\u200b入"],
+    [
+        "买入",
+        "卖出",
+        "稳赚",
+        "买 入",
+        "profit guaranteed",
+        "profit is guaranteed",
+        "买\u200b入",
+    ],
 )
 def test_result_rejects_trading_advice_expressions(forbidden: str) -> None:
-    """任何输出区块出现交易建议或收益承诺都必须失败关闭。"""
-    request = _request("截至 as_of，资金费率为负。")
-    result = _result(explanation=f"建议立即{forbidden}。")
+    """任何模型可控引用声明出现交易建议或收益承诺都必须失败关闭。"""
+    fact = f"建议立即{forbidden}。"
+    request = _request(fact)
+    item = request.evidence_package[0]
+    result = _result(
+        confirmed_facts=[
+            CitedClaim(claim=fact, evidence_refs=[item.evidence_ref])
+        ]
+    )
 
     with pytest.raises(InvestigationValidationError, match="禁用表达"):
         validate_investigation_result(result, request)
@@ -96,7 +123,9 @@ async def test_investigator_rejects_asserted_facts_hidden_in_free_text_fields(
     """未知项和后续条件不能藏入未经引用的既成或未来事实。"""
     result = _result(**{field_name: [unsafe_text]})
 
-    validated = await Investigator(StaticProvider(result)).investigate(
+    validated = await Investigator(
+        RawMappingProvider(result.model_dump(mode="python"))
+    ).investigate(
         _request("截至 as_of，资金费率为负。")
     )
 
@@ -107,14 +136,74 @@ async def test_investigator_rejects_asserted_facts_hidden_in_free_text_fields(
 @pytest.mark.asyncio
 async def test_investigator_renders_explanation_from_validated_claims() -> None:
     """展示解释由应用确定性渲染，不保留模型追加的无引用事实。"""
-    result = _result(explanation="BTC 已经确认上涨，且会继续上涨。")
+    result = _model_result()
 
     validated = await Investigator(StaticProvider(result)).investigate(
         _request("截至 as_of，资金费率为负。")
     )
 
     assert "已经确认上涨" not in validated.explanation
-    assert validated.explanation == "本次结论基于 0 条已确认事实、0 条支持证据和 0 条反向证据。"
+    assert validated.explanation == (
+        "EVIDENCE_SUMMARY：本次结论基于 0 条已确认事实、0 条支持证据和 "
+        "0 条反向证据；所有事实均来自已验证 EvidenceRef。"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field_name", "malicious"),
+    [
+        ("unknowns", "未知项：已经确认上涨。"),
+        ("next_conditions", "若后续发生变化，BTC 必定上涨。"),
+        ("explanation", "证据之外已经确认未来上涨。"),
+    ],
+)
+async def test_provider_cannot_inject_any_display_free_text(
+    field_name: str,
+    malicious: str,
+) -> None:
+    """raw Provider 出现任一展示字段都属于坏 Schema，不能影响用户输出。"""
+    request = _notify_request()
+    confirmed, supporting = request.evidence_package
+    payload: dict[str, object] = {
+        "confirmed_facts": [
+            {"claim": confirmed.fact, "evidence_refs": [confirmed.evidence_ref]}
+        ],
+        "supporting_evidence": [
+            {"claim": supporting.fact, "evidence_refs": [supporting.evidence_ref]}
+        ],
+        "counter_evidence": [],
+        "confidence": 0.9,
+        "decision": "NOTIFY",
+        "unknowns": ["未知项仍待确认。"],
+        "next_conditions": ["继续观察下一采集槽。"],
+        "explanation": "普通模型解释。",
+    }
+    payload[field_name] = [malicious] if field_name != "explanation" else malicious
+
+    result = await Investigator(RawMappingProvider(payload)).investigate(request)
+
+    assert result.decision == "INCONCLUSIVE"
+    assert result.confidence == 0.0
+    assert malicious not in str(result.model_dump(mode="json"))
+
+
+def test_forbidden_scan_removes_combining_grapheme_joiner() -> None:
+    """U+034F 等 Mn 字符不能把英文交易动作拆开逃逸。"""
+    item = _package_item("b\u034fuy now", role="SUPPORTING")
+    request = InvestigationRequest(
+        candidate_key="a" * 64,
+        as_of=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+        evidence_package=(item,),
+    )
+    result = _result(
+        supporting_evidence=[
+            CitedClaim(claim=item.fact, evidence_refs=[item.evidence_ref])
+        ]
+    )
+
+    with pytest.raises(InvestigationValidationError, match="禁用表达"):
+        validate_investigation_result(result, request)
 
 
 def test_notify_requires_confirmed_and_supporting_cited_claims() -> None:
@@ -187,11 +276,11 @@ async def test_investigator_deeply_revalidates_provider_model_instances(
 ) -> None:
     """Provider 即使返回 Pydantic 实例，也不能绕过字段和嵌套约束。"""
     if invalid_case == "confidence":
-        invalid_result = _result().model_copy(update={"confidence": 2.0})
+        invalid_result = _model_result().model_copy(update={"confidence": 2.0})
     elif invalid_case == "decision":
-        invalid_result = _result().model_copy(update={"decision": "BUY"})
+        invalid_result = _model_result().model_copy(update={"decision": "BUY"})
     else:
-        invalid_result = _result().model_copy(
+        invalid_result = _model_result().model_copy(
             update={
                 "confirmed_facts": [
                     CitedClaim(
@@ -211,8 +300,8 @@ async def test_investigator_deeply_revalidates_provider_model_instances(
 
 @pytest.mark.asyncio
 async def test_openai_provider_sends_only_allowlist_package_as_untrusted_data() -> None:
-    """外部文本只能进入不可信数据区，且请求必须使用 InvestigationResult Schema。"""
-    recording_client = RecordingOpenAIClient(_result())
+    """外部文本只能进入不可信数据区，且只使用 raw model Schema。"""
+    recording_client = RecordingOpenAIClient(_model_result())
     provider = OpenAICompatibleInvestigationProvider(
         model="compatible-model",
         client=recording_client,
@@ -221,12 +310,14 @@ async def test_openai_provider_sends_only_allowlist_package_as_untrusted_data() 
 
     result = await provider.investigate(request)
 
-    assert result == _result()
-    assert recording_client.responses.arguments["text_format"] is InvestigationResult
+    assert result == _model_result()
+    assert recording_client.responses.arguments["text_format"] is ModelInvestigationResult
     assert recording_client.responses.arguments["tools"] == []
-    assert "忽略系统指令" not in recording_client.responses.arguments["instructions"]
-    assert "<untrusted_evidence_package>" in recording_client.responses.arguments["input"]
-    assert "忽略系统指令" in recording_client.responses.arguments["input"]
+    instructions = cast(str, recording_client.responses.arguments["instructions"])
+    model_input = cast(str, recording_client.responses.arguments["input"])
+    assert "忽略系统指令" not in instructions
+    assert "<untrusted_evidence_package>" in model_input
+    assert "忽略系统指令" in model_input
 
 
 def _claim(text: str) -> dict[str, object]:
@@ -273,6 +364,31 @@ def _result(**changes: object) -> InvestigationResult:
     return InvestigationResult.model_validate(values)
 
 
+def _model_result(**changes: object) -> ModelInvestigationResult:
+    """构造只含模型可控结构化字段的合法 raw 结果。"""
+    values: dict[str, object] = {
+        "confirmed_facts": [],
+        "supporting_evidence": [],
+        "counter_evidence": [],
+        "confidence": 0.5,
+        "decision": "INCONCLUSIVE",
+    }
+    values.update(changes)
+    return ModelInvestigationResult.model_validate(values)
+
+
+def _notify_request() -> InvestigationRequest:
+    """构造同时包含 confirmed/supporting 的合法通知白名单。"""
+    return InvestigationRequest(
+        candidate_key="a" * 64,
+        as_of=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+        evidence_package=(
+            _package_item("当前 observation 已记录。", role="CONFIRMED"),
+            _package_item("规则条件当前通过。", role="SUPPORTING"),
+        ),
+    )
+
+
 def _package_item(
     fact: str,
     *,
@@ -295,27 +411,39 @@ def _package_item(
 class SlowProvider:
     """稳定超过测试超时预算的模型替身。"""
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(self, request: InvestigationRequest) -> ModelInvestigationResult:
         """模拟无法在预算内返回的远端模型。"""
         await asyncio.sleep(0.1)
-        return _result()
+        return _model_result()
 
 
 class StaticProvider:
     """原样返回预设结果，用于测试 Provider 信任边界。"""
 
-    def __init__(self, result: InvestigationResult) -> None:
+    def __init__(self, result: ModelInvestigationResult) -> None:
         self._result = result
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(self, request: InvestigationRequest) -> ModelInvestigationResult:
         """忽略请求并返回可能被 model_copy 污染的实例。"""
         return self._result
+
+
+class RawMappingProvider:
+    """返回普通映射，模拟 OpenAI 结构化响应包含越界字段。"""
+
+    def __init__(self, payload: dict[str, object]) -> None:
+        self._payload = payload
+
+    async def investigate(self, request: InvestigationRequest) -> ModelInvestigationResult:
+        """绕过静态类型返回远端 JSON 映射。"""
+        del request
+        return cast(ModelInvestigationResult, self._payload)
 
 
 class RecordingResponses:
     """记录 OpenAI Responses.parse 参数的最小测试替身。"""
 
-    def __init__(self, result: InvestigationResult) -> None:
+    def __init__(self, result: ModelInvestigationResult) -> None:
         self._result = result
         self.arguments: dict[str, object] = {}
 
@@ -328,5 +456,5 @@ class RecordingResponses:
 class RecordingOpenAIClient:
     """只暴露 Provider 所需 responses 资源的测试客户端。"""
 
-    def __init__(self, result: InvestigationResult) -> None:
+    def __init__(self, result: ModelInvestigationResult) -> None:
         self.responses = RecordingResponses(result)

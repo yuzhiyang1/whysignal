@@ -1,5 +1,6 @@
 import asyncio
 import os
+import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,7 +18,7 @@ from whysignal.agent.models import (
     CitedClaim,
     ContextEvidence,
     InvestigationRequest,
-    InvestigationResult,
+    ModelInvestigationResult,
 )
 from whysignal.evidence.models import (
     EvidenceDecision,
@@ -41,7 +42,7 @@ from whysignal.persistence.models import (
     InvestigationAttemptRecord,
     SignalRecord,
 )
-from whysignal.persistence.repositories import MarketObservationRepository
+from whysignal.persistence.repositories import LeaseLost, MarketObservationRepository
 from whysignal.rules.models import ShortCrowdingConfig
 from whysignal.rules.short_crowding import ShortCrowdingRule
 from whysignal.signals.models import SignalStatus
@@ -386,6 +387,228 @@ async def test_retry_after_model_commit_crash_does_not_call_model_twice(
     assert model.calls == 1
 
 
+@pytest.mark.asyncio
+async def test_context_failure_leaves_prepared_attempt_for_retry(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """ContextSource 超时或崩溃时，PREPARED 已提交且信号保持可恢复。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    context = FailOnceContext()
+    service = SignalInvestigationService(
+        session_factory,
+        SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state"),
+        FakeInvestigationProvider(),
+        context_source=context,
+    )
+
+    pending = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+        signal = await session.scalar(select(SignalRecord))
+    assert pending.pending is True
+    assert attempt is not None and attempt.phase == "PREPARED"
+    assert attempt.context_snapshot is None
+    assert attempt.lease_owner is None
+    assert signal is not None and signal.status == SignalStatus.INVESTIGATING
+    assert context.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_context_timeout_is_pending_at_prepared_phase(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """ContextSource 超过有界预算时取消调用并释放 PREPARED 租约。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    service = SignalInvestigationService(
+        session_factory,
+        SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state"),
+        FakeInvestigationProvider(),
+        context_source=SlowContext(),
+        context_timeout_seconds=0.05,
+    )
+
+    pending = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+    assert pending.pending is True
+    assert attempt is not None and attempt.phase == "PREPARED"
+    assert attempt.last_error_type == "TimeoutError"
+    assert attempt.lease_owner is None
+
+
+@pytest.mark.parametrize(
+    ("failure_phase", "expected_phase", "expected_context_calls"),
+    [
+        ("AFTER_CONTEXT_RESPONSE", "PREPARED", 2),
+        ("AFTER_CONTEXT_COMMIT", "CONTEXT_READY", 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_context_fault_boundary_matches_durable_snapshot(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    failure_phase: str,
+    expected_phase: str,
+    expected_context_calls: int,
+) -> None:
+    """响应提交前允许重取；CONTEXT_READY 提交后恢复不得再次读取来源。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    context = CountingEmptyContext()
+    service = SignalInvestigationService(
+        session_factory,
+        SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state"),
+        FakeInvestigationProvider(),
+        context_source=context,
+        fault_injector=FailOnceAt(failure_phase),
+    )
+
+    with pytest.raises(RuntimeError, match=failure_phase):
+        await service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+    assert attempt is not None and attempt.phase == expected_phase
+    assert (attempt.context_snapshot is not None) == (
+        expected_phase == "CONTEXT_READY"
+    )
+
+    recovered = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert recovered.status == SignalStatus.NOTIFIED
+    assert context.calls == expected_context_calls
+
+
+@pytest.mark.asyncio
+async def test_context_heartbeat_prevents_takeover_past_original_expiry(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """ContextSource 阻塞超过原租期时，心跳保证第二连接不能重复调用。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    context = BlockingContext()
+    first_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        FakeInvestigationProvider(),
+        context_source=context,
+        lease_seconds=0.15,
+    )
+    second_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        FakeInvestigationProvider(),
+        context_source=context,
+        lease_seconds=0.15,
+    )
+    first_task = asyncio.create_task(
+        first_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await context.started.wait()
+    await asyncio.sleep(0.3)
+
+    competing = await second_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    context.release.set()
+    first = await first_task
+
+    assert competing.pending is True
+    assert first.status == SignalStatus.NOTIFIED
+    assert context.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_context_worker_cannot_commit_after_takeover(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """心跳停止并被接管后，旧 worker 醒来不能推进、清租约或写终态。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    context = TakeoverContext()
+    stale_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        FakeInvestigationProvider(),
+        context_source=context,
+        lease_seconds=0.15,
+        heartbeat_enabled=False,
+    )
+    takeover_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        FakeInvestigationProvider(),
+        context_source=context,
+        lease_seconds=0.15,
+    )
+    stale_task = asyncio.create_task(
+        stale_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await context.first_started.wait()
+    await asyncio.sleep(0.3)
+
+    recovered = await takeover_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    context.release_first.set()
+    with pytest.raises(LeaseLost):
+        await stale_task
+
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+        signal = await session.scalar(select(SignalRecord))
+    assert recovered.status == SignalStatus.NOTIFIED
+    assert context.calls == 2
+    assert attempt is not None and attempt.phase == "FINALIZED"
+    assert attempt.lease_owner is None and attempt.lease_epoch >= 2
+    assert signal is not None and signal.status == SignalStatus.NOTIFIED
+
+
 @pytest.mark.parametrize(
     ("failure_phase", "persisted_phase"),
     [
@@ -453,8 +676,12 @@ async def test_two_connections_share_one_model_call_and_converge_terminal(
     await _persist_snapshots(session_factory, snapshots)
     evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
     model = BlockingCountingProvider()
-    first_service = SignalInvestigationService(session_factory, evidence, model)
-    second_service = SignalInvestigationService(session_factory, evidence, model)
+    first_service = SignalInvestigationService(
+        session_factory, evidence, model, lease_seconds=0.15
+    )
+    second_service = SignalInvestigationService(
+        session_factory, evidence, model, lease_seconds=0.15
+    )
     first_task = asyncio.create_task(
         first_service.investigate(
             features=features,
@@ -464,6 +691,7 @@ async def test_two_connections_share_one_model_call_and_converge_terminal(
         )
     )
     await model.started.wait()
+    await asyncio.sleep(0.3)
 
     competing = await second_service.investigate(
         features=features,
@@ -483,6 +711,49 @@ async def test_two_connections_share_one_model_call_and_converge_terminal(
     assert competing.status == SignalStatus.INVESTIGATING and competing.pending
     assert first.status == converged.status == SignalStatus.NOTIFIED
     assert first.decision_ref == converged.decision_ref
+    assert model.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_semantica_heartbeat_prevents_takeover_during_decision_write(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Semantica 决策写阻塞超过原租期时，独立心跳仍阻止第二 worker 接管。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = BlockingDecisionEvidencePort(
+        SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    )
+    model = CountingFakeProvider()
+    first_service = SignalInvestigationService(
+        session_factory, evidence, model, lease_seconds=0.15
+    )
+    second_service = SignalInvestigationService(
+        session_factory, evidence, model, lease_seconds=0.15
+    )
+    first_task = asyncio.create_task(
+        first_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await asyncio.to_thread(evidence.started.wait)
+    await asyncio.sleep(0.3)
+
+    competing = await second_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    evidence.release.set()
+    completed = await first_task
+
+    assert competing.pending is True
+    assert completed.status == SignalStatus.NOTIFIED
     assert model.calls == 1
 
 
@@ -636,18 +907,17 @@ async def _persist_snapshots(
 class SlowInvestigationProvider:
     """模拟超过编排超时预算的远端模型。"""
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(
+        self, request: InvestigationRequest
+    ) -> ModelInvestigationResult:
         """等待到超时取消；返回语句只用于满足端口签名。"""
         del request
-        await asyncio.sleep(0.1)
-        return InvestigationResult(
+        await asyncio.sleep(1)
+        return ModelInvestigationResult(
             confirmed_facts=[],
             supporting_evidence=[],
             counter_evidence=[],
-            unknowns=[],
-            explanation="不会到达",
             confidence=0,
-            next_conditions=[],
             decision="INCONCLUSIVE",
         )
 
@@ -655,18 +925,17 @@ class SlowInvestigationProvider:
 class MissingCounterProvider:
     """返回缺少强制 counter_evidence 字段的坏 Schema。"""
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(
+        self, request: InvestigationRequest
+    ) -> ModelInvestigationResult:
         """故意绕过静态端口类型，模拟远端 JSON 缺字段。"""
         del request
         return cast(
-            InvestigationResult,
+            ModelInvestigationResult,
             {
                 "confirmed_facts": [],
                 "supporting_evidence": [],
-                "unknowns": [],
-                "explanation": "缺少字段",
                 "confidence": 0.5,
-                "next_conditions": [],
                 "decision": "NOTIFY",
             },
         )
@@ -675,10 +944,12 @@ class MissingCounterProvider:
 class BadReferenceProvider:
     """返回语法正确但不属于本次 evidence package 的引用。"""
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(
+        self, request: InvestigationRequest
+    ) -> ModelInvestigationResult:
         """使用包内事实配合包外实体，验证引用 allowlist。"""
         item = request.evidence_package[0]
-        return InvestigationResult(
+        return ModelInvestigationResult(
             confirmed_facts=[
                 CitedClaim(
                     claim=item.fact,
@@ -687,10 +958,7 @@ class BadReferenceProvider:
             ],
             supporting_evidence=[],
             counter_evidence=[],
-            unknowns=[],
-            explanation="引用了不存在的实体。",
             confidence=0.9,
-            next_conditions=[],
             decision="NOTIFY",
         )
 
@@ -698,19 +966,21 @@ class BadReferenceProvider:
 class TradingAdviceProvider:
     """返回包含交易建议禁语的结构化结果。"""
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
-        """引用本身合法，但解释文本违反输出安全边界。"""
+    async def investigate(
+        self, request: InvestigationRequest
+    ) -> ModelInvestigationResult:
+        """复用合法引用但在模型声明中写禁语，验证全字符串扫描。"""
         item = request.evidence_package[0]
-        return InvestigationResult(
+        return ModelInvestigationResult(
             confirmed_facts=[
-                CitedClaim(claim=item.fact, evidence_refs=[item.evidence_ref])
+                CitedClaim(
+                    claim="建议立即买 入并声称 profit is guaranteed。",
+                    evidence_refs=[item.evidence_ref],
+                )
             ],
             supporting_evidence=[],
             counter_evidence=[],
-            unknowns=[],
-            explanation="建议立即买入并稳赚。",
             confidence=0.9,
-            next_conditions=[],
             decision="NOTIFY",
         )
 
@@ -804,6 +1074,27 @@ class FailingEvidencePort:
         self._delegate.flush()
 
 
+class BlockingDecisionEvidencePort(FailingEvidencePort):
+    """在线程内阻塞 AgentDecision 写入，验证 Semantica 边界心跳。"""
+
+    def __init__(self, delegate: SemanticaAdapter) -> None:
+        super().__init__(delegate, "never")
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def record_decision(
+        self,
+        decision: EvidenceDecision,
+        parent_ref: EvidenceRef,
+        used_refs: tuple[EvidenceRef, ...] | list[EvidenceRef],
+    ) -> EvidenceRef:
+        """通知测试线程后等待释放，再委托真实 Semantica 写入。"""
+        self.started.set()
+        if not self.release.wait(timeout=5):
+            raise TimeoutError("测试未及时释放 Semantica 写边界")
+        return self._delegate.record_decision(decision, parent_ref, used_refs)
+
+
 class CountingFakeProvider:
     """记录调用次数并复用确定性 Fake Provider。"""
 
@@ -811,7 +1102,9 @@ class CountingFakeProvider:
         self.calls = 0
         self._delegate = FakeInvestigationProvider()
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(
+        self, request: InvestigationRequest
+    ) -> ModelInvestigationResult:
         """计数后返回确定性结果。"""
         self.calls += 1
         return await self._delegate.investigate(request)
@@ -826,12 +1119,96 @@ class BlockingCountingProvider:
         self.release = asyncio.Event()
         self._delegate = FakeInvestigationProvider()
 
-    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+    async def investigate(
+        self, request: InvestigationRequest
+    ) -> ModelInvestigationResult:
         """记录调用并等待测试释放，再返回确定性结果。"""
         self.calls += 1
         self.started.set()
         await self.release.wait()
         return await self._delegate.investigate(request)
+
+
+class FailOnceContext:
+    """首次调用失败，用于证明 attempt 早于 ContextSource 持久化。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def load_context(
+        self, *, candidate_key: str, instrument: str, as_of: datetime
+    ) -> tuple[ContextEvidence, ...]:
+        """记录调用后抛出可重试来源故障。"""
+        del candidate_key, instrument, as_of
+        self.calls += 1
+        raise OSError("injected context failure")
+
+
+class CountingEmptyContext:
+    """记录调用次数的空 ContextSource。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def load_context(
+        self, *, candidate_key: str, instrument: str, as_of: datetime
+    ) -> tuple[ContextEvidence, ...]:
+        """返回空快照，但仍留下确定性调用计数。"""
+        del candidate_key, instrument, as_of
+        self.calls += 1
+        return ()
+
+
+class SlowContext(CountingEmptyContext):
+    """稳定超过 ContextSource 测试预算。"""
+
+    async def load_context(
+        self, *, candidate_key: str, instrument: str, as_of: datetime
+    ) -> tuple[ContextEvidence, ...]:
+        """等待取消，正常返回分支只用于满足端口。"""
+        del candidate_key, instrument, as_of
+        self.calls += 1
+        await asyncio.sleep(0.1)
+        return ()
+
+
+class BlockingContext(CountingEmptyContext):
+    """阻塞首个 ContextSource 调用，暴露心跳期间的并发 claim。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def load_context(
+        self, *, candidate_key: str, instrument: str, as_of: datetime
+    ) -> tuple[ContextEvidence, ...]:
+        """等待测试显式释放后返回空上下文。"""
+        del candidate_key, instrument, as_of
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return ()
+
+
+class TakeoverContext(CountingEmptyContext):
+    """仅阻塞旧 worker；接管 worker 的第二次读取立即完成。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_started = asyncio.Event()
+        self.release_first = asyncio.Event()
+
+    async def load_context(
+        self, *, candidate_key: str, instrument: str, as_of: datetime
+    ) -> tuple[ContextEvidence, ...]:
+        """第一次等待接管完成，后续调用返回同一空快照。"""
+        del candidate_key, instrument, as_of
+        self.calls += 1
+        if self.calls == 1:
+            self.first_started.set()
+            await self.release_first.wait()
+        return ()
 
 
 class StaticCounterContext:

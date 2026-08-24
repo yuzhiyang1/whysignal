@@ -145,6 +145,18 @@ class InvestigationRequest(BaseModel):
         return self
 
 
+class ModelInvestigationResult(BaseModel):
+    """模型唯一允许返回的选择型字段，不包含任何可展示自由文本。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    confirmed_facts: list[CitedClaim]
+    supporting_evidence: list[CitedClaim]
+    counter_evidence: list[CitedClaim]
+    confidence: float = Field(ge=0, le=1)
+    decision: InvestigationDecision
+
+
 class InvestigationResult(BaseModel):
     """完整且不可补默认值的调查输出；反向证据字段必须显式存在。"""
 

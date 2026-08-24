@@ -22,6 +22,105 @@ REPOSITORY_ROOT = Path(__file__).parents[2]
 
 
 @pytest.mark.asyncio
+async def test_upgrade_from_0005_adds_fencing_and_durable_context_phase() -> None:
+    """0005 升级后必须获得单调 fencing token 与独立 Context 快照阶段。"""
+    database_url = _test_database_url()
+    await _reset_database(database_url)
+    _run_alembic(database_url, "upgrade", "20260824_0005")
+    signal_id = uuid4()
+    attempt_id = uuid4()
+    legacy_request = {"candidate_key": "a" * 64, "evidence_package": ["legacy"]}
+    legacy_plan = {"version": 1, "entries": [{"kind": "legacy-context"}]}
+    seed_engine = create_async_engine(database_url)
+    try:
+        async with seed_engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO signals "
+                    "(id, idempotency_key, instrument, rule_version, window_start, "
+                    "window_end, status, summary, score, snapshot) VALUES "
+                    "(:id, :key, 'BTC-USDT-SWAP', 'v1', :started, :ended, "
+                    "'INVESTIGATING', 'legacy', 0.5, CAST(:snapshot AS jsonb))"
+                ),
+                {
+                    "id": signal_id,
+                    "key": "a" * 64,
+                    "started": datetime(2026, 8, 24, tzinfo=UTC),
+                    "ended": datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+                    "snapshot": json.dumps({}),
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO investigation_attempts "
+                    "(id, signal_id, attempt_key, phase, request_snapshot, "
+                    "evidence_plan) VALUES "
+                    "(:id, :signal_id, :key, 'PREPARED', "
+                    "CAST(:request AS jsonb), CAST(:plan AS jsonb))"
+                ),
+                {
+                    "id": attempt_id,
+                    "signal_id": signal_id,
+                    "key": "a" * 64,
+                    "request": json.dumps(legacy_request),
+                    "plan": json.dumps(legacy_plan),
+                },
+            )
+    finally:
+        await seed_engine.dispose()
+    _run_alembic(database_url, "upgrade", "head")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            columns = {
+                row.column_name: (row.data_type, row.is_nullable, row.column_default)
+                for row in (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name, data_type, is_nullable, column_default "
+                            "FROM information_schema.columns "
+                            "WHERE table_name = 'investigation_attempts' "
+                            "AND column_name IN "
+                            "('lease_epoch', 'context_snapshot', 'model_request_snapshot')"
+                        )
+                    )
+                )
+            }
+            phase_check = await connection.scalar(
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'ck_investigation_attempts_phase'"
+                )
+            )
+            revision = await connection.scalar(
+                text("SELECT version_num FROM alembic_version")
+            )
+            upgraded_attempt = (
+                await connection.execute(
+                    text(
+                        "SELECT phase, lease_epoch, context_snapshot, "
+                        "model_request_snapshot FROM investigation_attempts "
+                        "WHERE id = :attempt_id"
+                    ),
+                    {"attempt_id": attempt_id},
+                )
+            ).one()
+    finally:
+        await engine.dispose()
+
+    assert revision == "20260824_0006"
+    assert columns["lease_epoch"] == ("bigint", "NO", "0")
+    assert columns["context_snapshot"][:2] == ("jsonb", "YES")
+    assert columns["model_request_snapshot"][:2] == ("jsonb", "YES")
+    assert phase_check is not None and "CONTEXT_READY" in phase_check
+    assert upgraded_attempt.phase == "CONTEXT_READY"
+    assert upgraded_attempt.lease_epoch == 0
+    assert upgraded_attempt.context_snapshot == {"version": 1, "entries": []}
+    assert upgraded_attempt.model_request_snapshot == legacy_request
+
+
+@pytest.mark.asyncio
 async def test_upgrade_from_0004_adds_recoverable_investigation_attempt_outbox() -> None:
     """0004 升级 head 后必须获得 lease、phase、模型结果和决策 outbox 列。"""
     database_url = _test_database_url()
@@ -50,7 +149,7 @@ async def test_upgrade_from_0004_adds_recoverable_investigation_attempt_outbox()
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0005"
+    assert revision == "20260824_0006"
     assert columns["signal_id"] == ("uuid", "NO")
     assert columns["phase"] == ("character varying", "NO")
     assert columns["request_snapshot"] == ("jsonb", "NO")
@@ -170,8 +269,8 @@ async def test_upgrade_from_published_0002_normalizes_endpoint_and_preserves_gap
     ).key
     assert duplicate.id == gap_id
     assert row_count == 1
-    assert revision == "20260824_0005"
-    assert "20260824_0005 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0006"
+    assert "20260824_0006 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -255,8 +354,8 @@ async def test_upgrade_head_from_0001_adds_market_observation_key_and_numeric() 
         "idempotency_key": "character varying",
         "numeric_value": "numeric",
     }
-    assert revision == "20260824_0005"
-    assert "20260824_0005 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0006"
+    assert "20260824_0006 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -300,12 +399,12 @@ async def test_fresh_upgrade_head_installs_current_market_observation_structure(
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0005"
+    assert revision == "20260824_0006"
     assert numeric_type == "numeric"
     assert key_column == "NO"
     assert slot_column == "NO"
     assert slot_index == "ix_market_observations_instrument_collection_slot"
-    assert "20260824_0005 (head)" in _alembic_current(database_url)
+    assert "20260824_0006 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -415,7 +514,7 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
     assert same_gap.id == gap_id
     assert different_gap.id != gap_id
     assert new_observation.numeric_value == Decimal("100.000000000000000001")
-    assert "20260824_0005 (head)" in _alembic_current(database_url)
+    assert "20260824_0006 (head)" in _alembic_current(database_url)
 
 
 async def _insert_0001_history(

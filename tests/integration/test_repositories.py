@@ -20,6 +20,9 @@ from whysignal.persistence.models import (
     UserFeedbackRecord,
 )
 from whysignal.persistence.repositories import (
+    AttemptLease,
+    InvestigationAttemptRepository,
+    LeaseLost,
     MarketObservationIdempotencyConflict,
     MarketObservationRepository,
     NotificationIdempotencyConflict,
@@ -28,6 +31,7 @@ from whysignal.persistence.repositories import (
     UserFeedbackRepository,
 )
 from whysignal.signals.models import (
+    InvestigationPhase,
     NotificationChannel,
     SignalCandidate,
     SuccessfulNotification,
@@ -95,6 +99,64 @@ async def test_signal_repository_returns_existing_signal_for_same_rule_window(
         await second_session.commit()
 
     assert duplicate.id == first.id
+
+
+@pytest.mark.parametrize("takeover_owner", ["worker-b", "worker-a"])
+@pytest.mark.asyncio
+async def test_investigation_fencing_rejects_old_epoch_updates_and_release(
+    session_factory: async_sessionmaker[AsyncSession],
+    takeover_owner: str,
+) -> None:
+    """无论 owner 是否复用，旧 epoch 都不能推进 phase 或清除新租约。"""
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        signal = await SignalRepository(session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 0, 30, tzinfo=UTC))
+        )
+        repository = InvestigationAttemptRepository(session)
+        attempt = await repository.get_or_create(
+            signal_id=signal.id,
+            attempt_key=signal.idempotency_key,
+            request_snapshot={"candidate_key": signal.idempotency_key},
+            evidence_plan={"version": 1, "entries": []},
+            lease_owner="worker-a",
+            lease_expires_at=now - timedelta(seconds=1),
+        )
+        await session.commit()
+        old_lease = AttemptLease(
+            attempt_id=attempt.id,
+            signal_id=signal.id,
+            owner="worker-a",
+            epoch=attempt.lease_epoch,
+        )
+
+    async with session_factory() as session:
+        repository = InvestigationAttemptRepository(session)
+        new_lease = await repository.claim(
+            signal_id=signal.id,
+            owner=takeover_owner,
+            now=now,
+            lease_expires_at=now + timedelta(seconds=30),
+        )
+        assert new_lease is not None and new_lease.epoch > old_lease.epoch
+
+        with pytest.raises(LeaseLost):
+            await repository.advance_fenced(
+                old_lease,
+                expected_phase=InvestigationPhase.PREPARED,
+                target=InvestigationPhase.CONTEXT_READY,
+            )
+        with pytest.raises(LeaseLost):
+            await repository.release_fenced(
+                old_lease,
+                expected_phase=InvestigationPhase.PREPARED,
+                error_type="OLD_WORKER_FAILURE",
+            )
+        current = await repository.lock_for_update(signal.id)
+
+    assert current.phase == InvestigationPhase.PREPARED
+    assert current.lease_owner == takeover_owner
+    assert current.lease_epoch == new_lease.epoch
 
 
 @pytest.mark.asyncio

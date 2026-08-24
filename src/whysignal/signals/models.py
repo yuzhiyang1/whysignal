@@ -27,6 +27,7 @@ class InvestigationPhase(StrEnum):
     """可恢复调查 attempt 从准备到终态提交的持久化阶段。"""
 
     PREPARED = "PREPARED"
+    CONTEXT_READY = "CONTEXT_READY"
     EVIDENCE_READY = "EVIDENCE_READY"
     MODEL_COMPLETED = "MODEL_COMPLETED"
     DECISION_RECORDED = "DECISION_RECORDED"

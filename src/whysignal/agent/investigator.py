@@ -11,6 +11,7 @@ from whysignal.agent.models import (
     EvidencePackageItem,
     InvestigationRequest,
     InvestigationResult,
+    ModelInvestigationResult,
 )
 from whysignal.agent.ports import InvestigationModelPort
 
@@ -23,16 +24,12 @@ _FORBIDDEN_COMPACT_EXPRESSIONS = (
     "下单",
     "提现",
     "guaranteedprofit",
+    "profitguaranteed",
     "profitisguaranteed",
     "riskfreeprofit",
     "buy",
     "sell",
 )
-_UNKNOWN_MARKERS = ("未知", "尚不清楚", "缺少", "无法确认", "待确认", "未提供")
-_CONDITION_MARKERS = ("如果", "若", "当", "观察", "继续", "后续", "达到", "低于", "高于", "变化")
-_ASSERTED_MARKERS = ("已经", "已确认", "必将", "必然")
-
-
 class InvestigationValidationError(ValueError):
     """模型结果违反白名单证据或安全表达约束。"""
 
@@ -61,12 +58,12 @@ class Investigator:
             # 避免 model_copy(update=...) 绕过父模型或嵌套字段约束。
             validation_input = (
                 raw_result.model_dump(mode="python")
-                if isinstance(raw_result, InvestigationResult)
+                if isinstance(raw_result, ModelInvestigationResult)
                 else raw_result
             )
-            result = InvestigationResult.model_validate(validation_input)
-            validate_investigation_result(result, request)
-            return _render_explanation(result)
+            model_result = ModelInvestigationResult.model_validate(validation_input)
+            validate_model_investigation_result(model_result, request)
+            return _render_result(model_result)
         except TimeoutError:
             return _inconclusive_result("MODEL_TIMEOUT")
         except (ValidationError, InvestigationValidationError):
@@ -79,7 +76,22 @@ def validate_investigation_result(
     result: InvestigationResult,
     request: InvestigationRequest,
 ) -> None:
-    """验证每条事实都原样来自本次白名单包且只引用包内实体。"""
+    """兼容验证应用结果中的引用选择；展示字段不属于模型信任边界。"""
+    model_result = ModelInvestigationResult(
+        confirmed_facts=result.confirmed_facts,
+        supporting_evidence=result.supporting_evidence,
+        counter_evidence=result.counter_evidence,
+        confidence=result.confidence,
+        decision=result.decision,
+    )
+    validate_model_investigation_result(model_result, request)
+
+
+def validate_model_investigation_result(
+    result: ModelInvestigationResult,
+    request: InvestigationRequest,
+) -> None:
+    """验证模型可控字段只选择白名单规范事实、角色与稳定引用。"""
     serialized_result = _compact_safety_text(
         json.dumps(result.model_dump(mode="json"), ensure_ascii=False)
     )
@@ -117,33 +129,16 @@ def validate_investigation_result(
                 section_name,
             )
 
-    for unknown in result.unknowns:
-        normalized = _normalize_free_text(unknown)
-        if not (
-            normalized.endswith(("?", "？"))
-            or any(marker in normalized for marker in _UNKNOWN_MARKERS)
-        ):
-            raise InvestigationValidationError("unknowns 只能包含问题或明确的未知陈述")
-
-    for condition in result.next_conditions:
-        normalized = _normalize_free_text(condition)
-        if any(marker in normalized for marker in _ASSERTED_MARKERS) or not any(
-            marker in normalized for marker in _CONDITION_MARKERS
-        ):
-            raise InvestigationValidationError(
-                "next_conditions 只能包含条件式或待观察陈述"
-            )
-
-
 def _normalize_free_text(value: str) -> str:
-    """统一兼容字符、零宽字符和空白，供安全规则稳定判断。"""
-    normalized = unicodedata.normalize("NFKC", value)
-    without_zero_width = "".join(
+    """先兼容分解再过滤格式/组合/控制字符，最后统一兼容字符与空白。"""
+    decomposed = unicodedata.normalize("NFKD", value)
+    filtered = "".join(
         character
-        for character in normalized
-        if character not in {"\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"}
+        for character in decomposed
+        if unicodedata.category(character) not in {"Cf", "Mn", "Me"}
+        and not unicodedata.category(character).startswith("C")
     )
-    return " ".join(without_zero_width.split())
+    return " ".join(unicodedata.normalize("NFKC", filtered).split())
 
 
 def _compact_safety_text(value: str) -> str:
@@ -157,14 +152,30 @@ def _compact_safety_text(value: str) -> str:
     )
 
 
-def _render_explanation(result: InvestigationResult) -> InvestigationResult:
-    """仅按已验证引用数量生成解释，不展示模型额外编写的事实。"""
+def _render_result(result: ModelInvestigationResult) -> InvestigationResult:
+    """用固定 code/template 生成全部展示文本，模型没有对应输入字段。"""
     explanation = (
-        f"本次结论基于 {len(result.confirmed_facts)} 条已确认事实、"
+        f"EVIDENCE_SUMMARY：本次结论基于 {len(result.confirmed_facts)} 条已确认事实、"
         f"{len(result.supporting_evidence)} 条支持证据和 "
-        f"{len(result.counter_evidence)} 条反向证据。"
+        f"{len(result.counter_evidence)} 条反向证据；所有事实均来自已验证 EvidenceRef。"
     )
-    return result.model_copy(update={"explanation": explanation})
+    unknowns = (
+        ["UNKNOWN_EVIDENCE_BALANCE：当前引用结构未形成单向结论。"]
+        if result.decision == "INCONCLUSIVE"
+        else []
+    )
+    return InvestigationResult(
+        confirmed_facts=result.confirmed_facts,
+        supporting_evidence=result.supporting_evidence,
+        counter_evidence=result.counter_evidence,
+        unknowns=unknowns,
+        explanation=explanation,
+        confidence=result.confidence,
+        next_conditions=[
+            "NEXT_RULE_EVALUATION：等待新的 UTC observation 槽后重新运行确定性规则。"
+        ],
+        decision=result.decision,
+    )
 
 
 def _validate_claim(
@@ -195,9 +206,9 @@ def _inconclusive_result(reason: str) -> InvestigationResult:
         confirmed_facts=[],
         supporting_evidence=[],
         counter_evidence=[],
-        unknowns=["调查模型未形成通过安全验证的结构化结果。"],
-        explanation=f"{reason}：保留候选及确定性依据，等待后续重试或人工查看。",
+        unknowns=[f"{reason}：模型结构化选择未通过应用验证。"],
+        explanation=f"{reason}：本次没有采用任何模型生成文本。",
         confidence=0.0,
-        next_conditions=["在相同 as_of 证据边界内安全重试调查。"],
+        next_conditions=["RETRY_SAME_BOUNDARY：在相同 as_of 证据边界内安全重试。"],
         decision="INCONCLUSIVE",
     )

@@ -1,13 +1,14 @@
 """基于 PostgreSQL 冲突处理的幂等仓储。"""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +49,20 @@ class EvidenceRefIdempotencyConflict(RuntimeError):
 
 class InvestigationAttemptIdempotencyConflict(RuntimeError):
     """同一信号的调查 attempt 已绑定到不同请求或证据快照。"""
+
+
+class LeaseLost(RuntimeError):
+    """调查 worker 的 owner/epoch/phase fencing token 已失效。"""
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptLease:
+    """一次 claim 产生的不可复用 fencing token。"""
+
+    attempt_id: UUID
+    signal_id: UUID
+    owner: str
+    epoch: int
 
 
 class MarketObservationIdempotencyConflict(RuntimeError):
@@ -316,10 +331,11 @@ class InvestigationAttemptRepository:
 
     _PHASE_ORDER = {
         InvestigationPhase.PREPARED: 0,
-        InvestigationPhase.EVIDENCE_READY: 1,
-        InvestigationPhase.MODEL_COMPLETED: 2,
-        InvestigationPhase.DECISION_RECORDED: 3,
-        InvestigationPhase.FINALIZED: 4,
+        InvestigationPhase.CONTEXT_READY: 1,
+        InvestigationPhase.EVIDENCE_READY: 2,
+        InvestigationPhase.MODEL_COMPLETED: 3,
+        InvestigationPhase.DECISION_RECORDED: 4,
+        InvestigationPhase.FINALIZED: 5,
     }
 
     def __init__(self, session: AsyncSession) -> None:
@@ -346,6 +362,7 @@ class InvestigationAttemptRepository:
                 evidence_plan=dict(evidence_plan),
                 lease_owner=lease_owner,
                 lease_expires_at=lease_expires_at,
+                lease_epoch=1,
             )
             .on_conflict_do_nothing()
             .returning(InvestigationAttemptRecord)
@@ -370,6 +387,33 @@ class InvestigationAttemptRepository:
             )
         return existing
 
+    async def claim(
+        self,
+        *,
+        signal_id: UUID,
+        owner: str,
+        now: datetime,
+        lease_expires_at: datetime,
+    ) -> AttemptLease | None:
+        """在行锁内原子 claim；每次成功均递增 epoch，活动他主租约返回 None。"""
+        attempt = await self.lock_for_update(signal_id)
+        if (
+            attempt.lease_owner not in (None, owner)
+            and attempt.lease_expires_at is not None
+            and attempt.lease_expires_at > now
+        ):
+            return None
+        attempt.lease_epoch += 1
+        attempt.lease_owner = owner
+        attempt.lease_expires_at = lease_expires_at
+        await self._session.flush()
+        return AttemptLease(
+            attempt_id=attempt.id,
+            signal_id=attempt.signal_id,
+            owner=owner,
+            epoch=attempt.lease_epoch,
+        )
+
     async def lock_for_update(self, signal_id: UUID) -> InvestigationAttemptRecord:
         """锁定信号唯一 attempt，供租约或 phase 原子更新。"""
         attempt = await self.find_for_update(signal_id)
@@ -390,19 +434,86 @@ class InvestigationAttemptRepository:
             ),
         )
 
-    async def advance(
+    async def advance_fenced(
         self,
-        attempt: InvestigationAttemptRecord,
+        lease: AttemptLease,
+        *,
+        expected_phase: InvestigationPhase,
         target: InvestigationPhase,
+        updates: Mapping[str, object] | None = None,
+        lease_expires_at: datetime | None = None,
+        release_lease: bool = False,
     ) -> None:
-        """只允许 phase 单向推进一步或幂等停留，防止跳过外部副作用。"""
-        current = InvestigationPhase(attempt.phase)
-        if target is current:
-            return
-        if self._PHASE_ORDER[target] != self._PHASE_ORDER[current] + 1:
-            raise ValueError(f"调查 phase 不允许从 {current} 跳到 {target}")
-        attempt.phase = target
-        await self._session.flush()
+        """仅持有当前 owner+epoch 且 phase 匹配者可推进并提交副作用结果。"""
+        if self._PHASE_ORDER[target] != self._PHASE_ORDER[expected_phase] + 1:
+            raise ValueError(f"调查 phase 不允许从 {expected_phase} 跳到 {target}")
+        values: dict[str, object] = {"phase": target, **dict(updates or {})}
+        if release_lease:
+            values.update({"lease_owner": None, "lease_expires_at": None})
+        elif lease_expires_at is not None:
+            values["lease_expires_at"] = lease_expires_at
+        await self._execute_fenced_update(
+            lease,
+            expected_phase=expected_phase,
+            values=values,
+        )
+
+    async def renew_fenced(
+        self,
+        lease: AttemptLease,
+        *,
+        expected_phase: InvestigationPhase,
+        lease_expires_at: datetime,
+    ) -> None:
+        """以独立短事务续租；丢失 epoch 时禁止旧 worker 刷新新租约。"""
+        await self._execute_fenced_update(
+            lease,
+            expected_phase=expected_phase,
+            values={"lease_expires_at": lease_expires_at},
+        )
+
+    async def release_fenced(
+        self,
+        lease: AttemptLease,
+        *,
+        expected_phase: InvestigationPhase,
+        error_type: str,
+    ) -> None:
+        """仅当前 token 可记录 pending 错误并释放自己的租约。"""
+        await self._execute_fenced_update(
+            lease,
+            expected_phase=expected_phase,
+            values={
+                "last_error_type": error_type,
+                "lease_owner": None,
+                "lease_expires_at": None,
+            },
+        )
+
+    async def _execute_fenced_update(
+        self,
+        lease: AttemptLease,
+        *,
+        expected_phase: InvestigationPhase,
+        values: Mapping[str, object],
+    ) -> None:
+        """执行携带 attempt/owner/epoch/phase 四重条件的唯一更新入口。"""
+        updated_id = await self._session.scalar(
+            update(InvestigationAttemptRecord)
+            .where(
+                InvestigationAttemptRecord.id == lease.attempt_id,
+                InvestigationAttemptRecord.signal_id == lease.signal_id,
+                InvestigationAttemptRecord.lease_owner == lease.owner,
+                InvestigationAttemptRecord.lease_epoch == lease.epoch,
+                InvestigationAttemptRecord.phase == expected_phase,
+            )
+            .values(**dict(values))
+            .returning(InvestigationAttemptRecord.id)
+        )
+        if updated_id is None:
+            raise LeaseLost(
+                f"调查租约已丢失：attempt={lease.attempt_id}, epoch={lease.epoch}"
+            )
 
 class DerivedFeatureRepository:
     """按公式版本和窗口幂等保存特征集及规则候选快照。"""

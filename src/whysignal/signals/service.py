@@ -3,13 +3,13 @@
 import asyncio
 import json
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -43,9 +43,11 @@ from whysignal.persistence.models import (
     SignalRecord,
 )
 from whysignal.persistence.repositories import (
+    AttemptLease,
     DerivedFeatureRepository,
     EvidenceRefRepository,
     InvestigationAttemptRepository,
+    LeaseLost,
     MarketObservationRepository,
     SignalRepository,
 )
@@ -60,6 +62,7 @@ _TERMINAL_STATUSES = frozenset(
         SignalStatus.EVALUATED,
     }
 )
+_ExternalResult = TypeVar("_ExternalResult")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,11 +103,14 @@ class SignalInvestigationService:
         model_timeout_seconds: float = 15.0,
         context_source: ContextSourcePort | None = None,
         lease_seconds: float = 60.0,
+        context_timeout_seconds: float = 15.0,
+        semantica_timeout_seconds: float = 15.0,
+        heartbeat_enabled: bool = True,
         fault_injector: Callable[[str], None] | None = None,
     ) -> None:
         """注入窄端口；worker 只处理 BTC 市场证据，不持有交易能力。"""
-        if lease_seconds <= 0:
-            raise ValueError("lease_seconds 必须为正数")
+        if min(lease_seconds, context_timeout_seconds, semantica_timeout_seconds) <= 0:
+            raise ValueError("租约与外部调用超时必须为正数")
         self._session_factory = session_factory
         self._evidence = evidence_port
         self._investigator = Investigator(
@@ -113,6 +119,10 @@ class SignalInvestigationService:
         )
         self._context_source = context_source or EmptyContextSource()
         self._lease_seconds = lease_seconds
+        self._context_timeout_seconds = context_timeout_seconds
+        self._model_timeout_seconds = model_timeout_seconds + max(0.1, lease_seconds)
+        self._semantica_timeout_seconds = semantica_timeout_seconds
+        self._heartbeat_enabled = heartbeat_enabled
         self._worker_id = uuid4().hex
         self._fault_injector = fault_injector or (lambda phase: None)
         self._candidate_locks: dict[str, asyncio.Lock] = {}
@@ -165,23 +175,12 @@ class SignalInvestigationService:
         )
         if isinstance(claimed, SignalInvestigationOutcome):
             return claimed
-        if isinstance(claimed, UUID):
+        if isinstance(claimed, AttemptLease):
             return await self._resume(
-                signal_id=claimed,
+                lease=claimed,
                 rule_result=rule_result,
                 as_of=as_of,
             )
-
-        contexts = tuple(
-            ContextEvidence.model_validate(item.model_dump(mode="python"))
-            for item in await self._context_source.load_context(
-                candidate_key=rule_result.idempotency_key,
-                instrument=rule_result.instrument,
-                as_of=as_of,
-            )
-        )
-        if any(item.occurred_at > as_of for item in contexts):
-            raise ValueError("上下文证据不能晚于 as_of")
         now = datetime.now(UTC)
         async with self._session_factory() as session, session.begin():
             signal_repository = SignalRepository(session)
@@ -197,14 +196,14 @@ class SignalInvestigationService:
             attempt_repository = InvestigationAttemptRepository(session)
             attempt = await attempt_repository.find_for_update(signal.id)
             if attempt is not None:
-                if (
-                    attempt.lease_owner not in (None, self._worker_id)
-                    and attempt.lease_expires_at is not None
-                    and attempt.lease_expires_at > now
-                ):
+                lease = await attempt_repository.claim(
+                    signal_id=signal.id,
+                    owner=self._worker_id,
+                    now=now,
+                    lease_expires_at=self._lease_deadline(),
+                )
+                if lease is None:
                     return _pending_outcome(signal, attempt)
-                attempt.lease_owner = self._worker_id
-                attempt.lease_expires_at = now + timedelta(seconds=self._lease_seconds)
             else:
                 observations = await MarketObservationRepository(session).list_window(
                     instrument=features.instrument,
@@ -233,7 +232,7 @@ class SignalInvestigationService:
                     features,
                     rule_result,
                     rule_config,
-                    contexts,
+                    (),
                     as_of,
                     observation_input_hash,
                 )
@@ -249,12 +248,17 @@ class SignalInvestigationService:
                     ),
                     evidence_plan=evidence_plan,
                     lease_owner=self._worker_id,
-                    lease_expires_at=now + timedelta(seconds=self._lease_seconds),
+                    lease_expires_at=self._lease_deadline(),
                 )
-            signal_id = signal.id
+                lease = AttemptLease(
+                    attempt_id=attempt.id,
+                    signal_id=signal.id,
+                    owner=self._worker_id,
+                    epoch=attempt.lease_epoch,
+                )
 
         return await self._resume(
-            signal_id=signal_id,
+            lease=lease,
             rule_result=rule_result,
             as_of=as_of,
         )
@@ -262,55 +266,143 @@ class SignalInvestigationService:
     async def _resume(
         self,
         *,
-        signal_id: UUID,
+        lease: AttemptLease,
         rule_result: ShortCrowdingResult,
         as_of: datetime,
     ) -> SignalInvestigationOutcome:
         """依据已提交 phase 重放下一步；完成模型后永不再次调用模型。"""
+        signal_id = lease.signal_id
         while True:
             attempt = await self._read_attempt(signal_id)
             phase = InvestigationPhase(attempt.phase)
             if phase is InvestigationPhase.PREPARED:
                 try:
-                    refs = _record_evidence_plan(self._evidence, attempt.evidence_plan)
-                except Exception as error:  # noqa: BLE001 - 暂态证据写失败可恢复
-                    return await self._mark_pending(signal_id, error)
+                    raw_contexts = await self._run_external(
+                        lease,
+                        phase,
+                        lambda: self._context_source.load_context(
+                            candidate_key=rule_result.idempotency_key,
+                            instrument=rule_result.instrument,
+                            as_of=as_of,
+                        ),
+                        timeout_seconds=self._context_timeout_seconds,
+                    )
+                    contexts = tuple(
+                        ContextEvidence.model_validate(item.model_dump(mode="python"))
+                        for item in raw_contexts
+                    )
+                    if any(item.occurred_at > as_of for item in contexts):
+                        raise ValueError("上下文证据不能晚于 as_of")
+                except LeaseLost:
+                    raise
+                except Exception as error:  # noqa: BLE001 - Context 暂态失败可恢复
+                    return await self._mark_pending(lease, phase, error)
+                context_plan = _build_context_plan(contexts)
+                combined_plan = _combine_evidence_plans(
+                    attempt.evidence_plan, context_plan
+                )
+                request = _request_from_plan(
+                    rule_result.idempotency_key,
+                    as_of,
+                    combined_plan,
+                )
+                self._fault_injector("AFTER_CONTEXT_RESPONSE")
                 async with self._session_factory() as session, session.begin():
                     repository = InvestigationAttemptRepository(session)
-                    locked = await repository.lock_for_update(signal_id)
-                    if InvestigationPhase(locked.phase) is InvestigationPhase.PREPARED:
-                        evidence_refs = EvidenceRefRepository(session)
-                        for ref in refs:
-                            await evidence_refs.get_or_create(signal_id, ref)
-                        await repository.advance(
-                            locked, InvestigationPhase.EVIDENCE_READY
-                        )
-                        self._renew_lease(locked)
+                    await repository.advance_fenced(
+                        lease,
+                        expected_phase=phase,
+                        target=InvestigationPhase.CONTEXT_READY,
+                        updates={
+                            "context_snapshot": context_plan,
+                            "model_request_snapshot": cast(
+                                dict[str, object], request.model_dump(mode="json")
+                            ),
+                            "last_error_type": None,
+                        },
+                        lease_expires_at=self._lease_deadline(),
+                    )
+                self._fault_injector("AFTER_CONTEXT_COMMIT")
+                continue
+
+            if phase is InvestigationPhase.CONTEXT_READY:
+                if attempt.context_snapshot is None:
+                    raise RuntimeError("CONTEXT_READY 缺少 context snapshot")
+                combined_plan = _combine_evidence_plans(
+                    attempt.evidence_plan, attempt.context_snapshot
+                )
+                try:
+                    refs = await self._run_external(
+                        lease,
+                        phase,
+                        lambda: asyncio.to_thread(
+                            _record_evidence_plan,
+                            self._evidence,
+                            combined_plan,
+                        ),
+                        timeout_seconds=self._semantica_timeout_seconds,
+                    )
+                except LeaseLost:
+                    raise
+                except Exception as error:  # noqa: BLE001 - 暂态证据写失败可恢复
+                    return await self._mark_pending(lease, phase, error)
+                async with self._session_factory() as session, session.begin():
+                    repository = InvestigationAttemptRepository(session)
+                    evidence_refs = EvidenceRefRepository(session)
+                    for ref in refs:
+                        await evidence_refs.get_or_create(signal_id, ref)
+                    await repository.advance_fenced(
+                        lease,
+                        expected_phase=phase,
+                        target=InvestigationPhase.EVIDENCE_READY,
+                        updates={"last_error_type": None},
+                        lease_expires_at=self._lease_deadline(),
+                    )
                 continue
 
             if phase is InvestigationPhase.EVIDENCE_READY:
-                request = InvestigationRequest.model_validate(attempt.request_snapshot)
-                result = await self._investigator.investigate(request)
-                refs = _refs_from_plan(attempt.evidence_plan)
+                if attempt.model_request_snapshot is None or attempt.context_snapshot is None:
+                    raise RuntimeError("EVIDENCE_READY 缺少模型请求或 context snapshot")
+                request = InvestigationRequest.model_validate(
+                    attempt.model_request_snapshot
+                )
+                try:
+                    result = await self._run_external(
+                        lease,
+                        phase,
+                        lambda: self._investigator.investigate(request),
+                        timeout_seconds=self._model_timeout_seconds,
+                    )
+                except LeaseLost:
+                    raise
+                except Exception as error:  # noqa: BLE001 - 非业务模型失败可恢复
+                    return await self._mark_pending(lease, phase, error)
+                combined_plan = _combine_evidence_plans(
+                    attempt.evidence_plan, attempt.context_snapshot
+                )
+                refs = _refs_from_plan(combined_plan)
                 used_refs = _used_refs(result, request, refs)
-                candidate_ref = _candidate_ref_from_plan(attempt.evidence_plan)
+                candidate_ref = _candidate_ref_from_plan(combined_plan)
                 decision = _evidence_decision(
                     rule_result, result, used_refs, as_of
                 )
                 payload = _decision_payload(decision, candidate_ref, used_refs)
                 async with self._session_factory() as session, session.begin():
                     repository = InvestigationAttemptRepository(session)
-                    locked = await repository.lock_for_update(signal_id)
-                    if InvestigationPhase(locked.phase) is InvestigationPhase.EVIDENCE_READY:
-                        locked.validated_result = cast(
+                    await repository.advance_fenced(
+                        lease,
+                        expected_phase=phase,
+                        target=InvestigationPhase.MODEL_COMPLETED,
+                        updates={
+                            "validated_result": cast(
                             dict[str, object], result.model_dump(mode="json")
-                        )
-                        locked.decision_payload = cast(dict[str, object], payload)
-                        locked.model_completed_at = datetime.now(UTC)
-                        await repository.advance(
-                            locked, InvestigationPhase.MODEL_COMPLETED
-                        )
-                        self._renew_lease(locked)
+                            ),
+                            "decision_payload": cast(dict[str, object], payload),
+                            "model_completed_at": datetime.now(UTC),
+                            "last_error_type": None,
+                        },
+                        lease_expires_at=self._lease_deadline(),
+                    )
                 self._fault_injector("AFTER_MODEL_COMMIT")
                 continue
 
@@ -321,28 +413,41 @@ class SignalInvestigationService:
                     attempt.decision_payload
                 )
                 try:
-                    decision_ref = self._evidence.record_decision(
-                        decision, parent_ref, used_refs
+                    decision_ref = await self._run_external(
+                        lease,
+                        phase,
+                        lambda: asyncio.to_thread(
+                            _record_decision_and_flush,
+                            self._evidence,
+                            decision,
+                            parent_ref,
+                            used_refs,
+                        ),
+                        timeout_seconds=self._semantica_timeout_seconds,
                     )
-                    self._evidence.flush()
+                except LeaseLost:
+                    raise
                 except Exception as error:  # noqa: BLE001 - Semantica 暂态失败保持 pending
-                    return await self._mark_pending(signal_id, error)
+                    return await self._mark_pending(lease, phase, error)
                 self._fault_injector("AFTER_SEMANTICA_WRITE")
                 async with self._session_factory() as session, session.begin():
                     repository = InvestigationAttemptRepository(session)
-                    locked = await repository.lock_for_update(signal_id)
-                    if InvestigationPhase(locked.phase) is InvestigationPhase.MODEL_COMPLETED:
-                        locked.decision_ref = cast(
-                            dict[str, object], _ref_payload(decision_ref)
-                        )
-                        locked.semantica_completed_at = datetime.now(UTC)
-                        await EvidenceRefRepository(session).get_or_create(
-                            signal_id, decision_ref
-                        )
-                        await repository.advance(
-                            locked, InvestigationPhase.DECISION_RECORDED
-                        )
-                        self._renew_lease(locked)
+                    await EvidenceRefRepository(session).get_or_create(
+                        signal_id, decision_ref
+                    )
+                    await repository.advance_fenced(
+                        lease,
+                        expected_phase=phase,
+                        target=InvestigationPhase.DECISION_RECORDED,
+                        updates={
+                            "decision_ref": cast(
+                                dict[str, object], _ref_payload(decision_ref)
+                            ),
+                            "semantica_completed_at": datetime.now(UTC),
+                            "last_error_type": None,
+                        },
+                        lease_expires_at=self._lease_deadline(),
+                    )
                 continue
 
             if phase is InvestigationPhase.DECISION_RECORDED:
@@ -357,14 +462,16 @@ class SignalInvestigationService:
                     if existing is not None:
                         return existing
                     repository = InvestigationAttemptRepository(session)
-                    locked = await repository.lock_for_update(signal_id)
+                    await repository.advance_fenced(
+                        lease,
+                        expected_phase=phase,
+                        target=InvestigationPhase.FINALIZED,
+                        updates={"finalized_at": datetime.now(UTC)},
+                        release_lease=True,
+                    )
                     outcome = await _finish(
                         signal_repository, signal, result, decision_ref
                     )
-                    await repository.advance(locked, InvestigationPhase.FINALIZED)
-                    locked.finalized_at = datetime.now(UTC)
-                    locked.lease_owner = None
-                    locked.lease_expires_at = None
                     self._fault_injector("BEFORE_FINAL_COMMIT")
                 return outcome
 
@@ -388,7 +495,7 @@ class SignalInvestigationService:
         *,
         candidate_key: str,
         expected_snapshot: Mapping[str, JsonValue],
-    ) -> SignalInvestigationOutcome | UUID | None:
+    ) -> SignalInvestigationOutcome | AttemptLease | None:
         """优先恢复已固化 attempt，避免重试再次依赖 ContextSource。"""
         now = datetime.now(UTC)
         async with self._session_factory() as session, session.begin():
@@ -405,36 +512,94 @@ class SignalInvestigationService:
             attempt = await repository.find_for_update(signal.id)
             if attempt is None:
                 return None
-            if (
-                attempt.lease_owner not in (None, self._worker_id)
-                and attempt.lease_expires_at is not None
-                and attempt.lease_expires_at > now
-            ):
+            lease = await repository.claim(
+                signal_id=signal.id,
+                owner=self._worker_id,
+                now=now,
+                lease_expires_at=self._lease_deadline(),
+            )
+            if lease is None:
                 return _pending_outcome(signal, attempt)
-            attempt.lease_owner = self._worker_id
-            attempt.lease_expires_at = now + timedelta(seconds=self._lease_seconds)
-            return signal.id
+            return lease
 
     async def _mark_pending(
-        self, signal_id: UUID, error: Exception
+        self,
+        lease: AttemptLease,
+        phase: InvestigationPhase,
+        error: Exception,
     ) -> SignalInvestigationOutcome:
         """记录暂态错误并释放租约，信号继续保持 INVESTIGATING。"""
         async with self._session_factory() as session, session.begin():
-            attempt = await InvestigationAttemptRepository(session).lock_for_update(
-                signal_id
+            repository = InvestigationAttemptRepository(session)
+            await repository.release_fenced(
+                lease,
+                expected_phase=phase,
+                error_type=type(error).__name__,
             )
-            attempt.last_error_type = type(error).__name__
-            attempt.lease_owner = None
-            attempt.lease_expires_at = None
-            signal = await SignalRepository(session).lock_for_update(signal_id)
+            attempt = await repository.lock_for_update(lease.signal_id)
+            signal = await SignalRepository(session).lock_for_update(lease.signal_id)
             return _pending_outcome(signal, attempt)
 
-    def _renew_lease(self, attempt: InvestigationAttemptRecord) -> None:
-        """在每次 phase 提交时延长当前 worker 租约。"""
-        attempt.lease_owner = self._worker_id
-        attempt.lease_expires_at = datetime.now(UTC) + timedelta(
-            seconds=self._lease_seconds
+    async def _renew_lease(
+        self,
+        lease: AttemptLease,
+        phase: InvestigationPhase,
+    ) -> None:
+        """使用独立短会话续租，旧 epoch 无法刷新接管者的租约。"""
+        async with self._session_factory() as session, session.begin():
+            await InvestigationAttemptRepository(session).renew_fenced(
+                lease,
+                expected_phase=phase,
+                lease_expires_at=self._lease_deadline(),
+            )
+
+    async def _run_external(
+        self,
+        lease: AttemptLease,
+        phase: InvestigationPhase,
+        operation: Callable[[], Awaitable[_ExternalResult]],
+        *,
+        timeout_seconds: float,
+    ) -> _ExternalResult:
+        """在有界外部调用期间心跳续租；心跳丢失立即丢弃旧 worker 结果。"""
+        async def invoke() -> _ExternalResult:
+            return await operation()
+
+        async def heartbeat() -> None:
+            interval = max(0.01, self._lease_seconds / 3)
+            while True:
+                await asyncio.sleep(interval)
+                await self._renew_lease(lease, phase)
+
+        operation_task = asyncio.create_task(invoke())
+        heartbeat_task = (
+            asyncio.create_task(heartbeat()) if self._heartbeat_enabled else None
         )
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                if heartbeat_task is None:
+                    return await operation_task
+                done, _ = await asyncio.wait(
+                    {operation_task, heartbeat_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if heartbeat_task in done:
+                    await heartbeat_task
+                    raise RuntimeError("租约心跳意外停止")  # pragma: no cover
+                return await operation_task
+        finally:
+            operation_task.cancel()
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+            await asyncio.gather(
+                operation_task,
+                *(task for task in (heartbeat_task,) if task is not None),
+                return_exceptions=True,
+            )
+
+    def _lease_deadline(self) -> datetime:
+        """生成本 worker 下一次必须心跳前的 UTC 租约截止时间。"""
+        return datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
 
 
 def _build_evidence_plan(
@@ -640,6 +805,78 @@ def _build_evidence_plan(
     ), request
 
 
+def _build_context_plan(
+    contexts: Sequence[ContextEvidence],
+) -> dict[str, JsonValue]:
+    """把 ContextSource 返回值固化为独立不可变计划，恢复时不再调用来源。"""
+    entries: list[dict[str, JsonValue]] = []
+    for context in contexts:
+        context_payload: dict[str, JsonValue] = {
+            "source": context.source,
+            "fact": context.fact,
+            "role": context.role,
+            "metadata": context.metadata,
+        }
+        observation = EvidenceObservation(
+            external_id=f"context:{context.source}:{context.external_id}",
+            observed_at=context.occurred_at,
+            source=context.source,
+            content_hash=_content_hash(context_payload),
+            metadata=context_payload,
+        )
+        ref = make_evidence_ref(
+            EvidenceKind.OBSERVATION,
+            observation.external_id,
+            observation.observed_at,
+            observation.content_hash,
+        )
+        entries.append(
+            _planned_entry(
+                "Observation",
+                {
+                    "external_id": observation.external_id,
+                    "occurred_at": observation.observed_at.isoformat(),
+                    "source": observation.source,
+                    "content_hash": observation.content_hash,
+                    "metadata": context_payload,
+                },
+                ref,
+                context.fact,
+                context.role,
+                (),
+            )
+        )
+    return cast(dict[str, JsonValue], {"version": 1, "entries": entries})
+
+
+def _combine_evidence_plans(
+    base_plan: Mapping[str, object],
+    context_plan: Mapping[str, object],
+) -> dict[str, JsonValue]:
+    """按 base→context 的稳定顺序组合两个已提交计划，不修改任一快照。"""
+    entries = [
+        *(_plan_entries(base_plan)),
+        *(_plan_entries(context_plan, allow_empty=True)),
+    ]
+    return cast(dict[str, JsonValue], {"version": 1, "entries": entries})
+
+
+def _request_from_plan(
+    candidate_key: str,
+    as_of: datetime,
+    plan: Mapping[str, object],
+) -> InvestigationRequest:
+    """仅从持久化 evidence plan 确定性重建模型 allowlist 请求。"""
+    return InvestigationRequest(
+        candidate_key=candidate_key,
+        as_of=as_of,
+        evidence_package=tuple(
+            _package_item_from_plan(cast(Mapping[str, JsonValue], entry))
+            for entry in _plan_entries(plan)
+        ),
+    )
+
+
 def _planned_entry(
     kind: str,
     domain: Mapping[str, JsonValue],
@@ -674,10 +911,14 @@ def _package_item_from_plan(entry: Mapping[str, JsonValue]) -> EvidencePackageIt
     )
 
 
-def _plan_entries(plan: Mapping[str, object]) -> tuple[dict[str, object], ...]:
+def _plan_entries(
+    plan: Mapping[str, object],
+    *,
+    allow_empty: bool = False,
+) -> tuple[dict[str, object], ...]:
     """收紧数据库 JSONB 计划形状，不接受部分或非对象条目。"""
     raw_entries = plan.get("entries")
-    if not isinstance(raw_entries, list) or not raw_entries:
+    if not isinstance(raw_entries, list) or (not raw_entries and not allow_empty):
         raise RuntimeError("evidence_plan 缺少 entries")
     if any(not isinstance(item, dict) for item in raw_entries):
         raise RuntimeError("evidence_plan entry 必须是对象")
@@ -769,6 +1010,18 @@ def _record_evidence_plan(
             raise RuntimeError(f"EvidencePort 返回了非计划稳定引用：{planned_ref.entity_id}")
         recorded.append(actual_ref)
     return tuple(recorded)
+
+
+def _record_decision_and_flush(
+    evidence: EvidencePort,
+    decision: EvidenceDecision,
+    parent_ref: EvidenceRef,
+    used_refs: Sequence[EvidenceRef],
+) -> EvidenceRef:
+    """用稳定 outbox 内容幂等写决定，并把显式 flush 纳入同一重放边界。"""
+    ref = evidence.record_decision(decision, parent_ref, used_refs)
+    evidence.flush()
+    return ref
 
 
 def _decision_payload(
