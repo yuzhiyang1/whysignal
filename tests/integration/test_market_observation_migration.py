@@ -22,6 +22,47 @@ REPOSITORY_ROOT = Path(__file__).parents[2]
 
 
 @pytest.mark.asyncio
+async def test_upgrade_from_0004_adds_recoverable_investigation_attempt_outbox() -> None:
+    """0004 升级 head 后必须获得 lease、phase、模型结果和决策 outbox 列。"""
+    database_url = _test_database_url()
+    await _reset_database(database_url)
+    _run_alembic(database_url, "upgrade", "20260824_0004")
+    _run_alembic(database_url, "upgrade", "head")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            columns = {
+                row.column_name: (row.data_type, row.is_nullable)
+                for row in (
+                    await connection.execute(
+                        text(
+                            "SELECT column_name, data_type, is_nullable "
+                            "FROM information_schema.columns "
+                            "WHERE table_name = 'investigation_attempts'"
+                        )
+                    )
+                )
+            }
+            revision = await connection.scalar(
+                text("SELECT version_num FROM alembic_version")
+            )
+    finally:
+        await engine.dispose()
+
+    assert revision == "20260824_0005"
+    assert columns["signal_id"] == ("uuid", "NO")
+    assert columns["phase"] == ("character varying", "NO")
+    assert columns["request_snapshot"] == ("jsonb", "NO")
+    assert columns["evidence_plan"] == ("jsonb", "NO")
+    assert columns["validated_result"] == ("jsonb", "YES")
+    assert columns["decision_payload"] == ("jsonb", "YES")
+    assert columns["decision_ref"] == ("jsonb", "YES")
+    assert columns["lease_owner"] == ("character varying", "YES")
+    assert columns["lease_expires_at"] == ("timestamp with time zone", "YES")
+
+
+@pytest.mark.asyncio
 async def test_0002_backfill_is_frozen_to_published_b423_semantics() -> None:
     """0002 必须永久使用 b423 发布时的 legacy endpoint 占位符。"""
     database_url = _test_database_url()
@@ -102,7 +143,7 @@ async def test_upgrade_from_published_0002_normalizes_endpoint_and_preserves_gap
                 instrument="BTC-USDT-SWAP",
                 observed_at=observed_at,
                 kind="COLLECTION_GAP",
-                snapshot={"category": "STALE_DATA", "reason": "retry after 0003"},
+                snapshot=migrated.snapshot,
             )
             await session.commit()
             row_count = await session.scalar(
@@ -129,8 +170,8 @@ async def test_upgrade_from_published_0002_normalizes_endpoint_and_preserves_gap
     ).key
     assert duplicate.id == gap_id
     assert row_count == 1
-    assert revision == "20260824_0004"
-    assert "20260824_0004 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0005"
+    assert "20260824_0005 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -214,8 +255,8 @@ async def test_upgrade_head_from_0001_adds_market_observation_key_and_numeric() 
         "idempotency_key": "character varying",
         "numeric_value": "numeric",
     }
-    assert revision == "20260824_0004"
-    assert "20260824_0004 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0005"
+    assert "20260824_0005 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -259,12 +300,12 @@ async def test_fresh_upgrade_head_installs_current_market_observation_structure(
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0004"
+    assert revision == "20260824_0005"
     assert numeric_type == "numeric"
     assert key_column == "NO"
     assert slot_column == "NO"
     assert slot_index == "ix_market_observations_instrument_collection_slot"
-    assert "20260824_0004 (head)" in _alembic_current(database_url)
+    assert "20260824_0005 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -374,7 +415,7 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
     assert same_gap.id == gap_id
     assert different_gap.id != gap_id
     assert new_observation.numeric_value == Decimal("100.000000000000000001")
-    assert "20260824_0004 (head)" in _alembic_current(database_url)
+    assert "20260824_0005 (head)" in _alembic_current(database_url)
 
 
 async def _insert_0001_history(

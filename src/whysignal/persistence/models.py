@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from whysignal.persistence.base import Base
-from whysignal.signals.models import NotificationChannel, SignalStatus
+from whysignal.signals.models import InvestigationPhase, NotificationChannel, SignalStatus
 
 
 class MarketObservationRecord(Base):
@@ -160,6 +160,54 @@ class EvidenceRefRecord(Base):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class InvestigationAttemptRecord(Base):
+    """跨 PostgreSQL、模型和 Semantica 可租约恢复的一次调查 Saga。"""
+
+    __tablename__ = "investigation_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "phase IN ('PREPARED', 'EVIDENCE_READY', 'MODEL_COMPLETED', "
+            "'DECISION_RECORDED', 'FINALIZED')",
+            name="ck_investigation_attempts_phase",
+        ),
+        CheckConstraint(
+            "(lease_owner IS NULL) = (lease_expires_at IS NULL)",
+            name="ck_investigation_attempts_lease_pair",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    signal_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("signals.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+    )
+    attempt_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    phase: Mapped[InvestigationPhase] = mapped_column(String(32), nullable=False)
+    request_snapshot: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    evidence_plan: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    validated_result: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    decision_payload: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    decision_ref: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error_type: Mapped[str | None] = mapped_column(String(255))
+    model_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    semantica_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
 

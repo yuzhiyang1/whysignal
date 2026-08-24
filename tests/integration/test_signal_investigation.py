@@ -13,7 +13,12 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from whysignal.agent.fake_provider import FakeInvestigationProvider
-from whysignal.agent.models import CitedClaim, InvestigationRequest, InvestigationResult
+from whysignal.agent.models import (
+    CitedClaim,
+    ContextEvidence,
+    InvestigationRequest,
+    InvestigationResult,
+)
 from whysignal.evidence.models import (
     EvidenceDecision,
     EvidenceFeature,
@@ -21,6 +26,8 @@ from whysignal.evidence.models import (
     EvidenceObservation,
     EvidenceRef,
     EvidenceRelationType,
+    EvidenceRuleCondition,
+    EvidenceSignalCandidate,
     ExportFormat,
     IntegrityResult,
 )
@@ -28,7 +35,12 @@ from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.features.engine import FeatureEngine
 from whysignal.features.models import FeatureWindow
 from whysignal.market.models import MarketSnapshot
-from whysignal.persistence.models import DerivedFeatureRecord, EvidenceRefRecord, SignalRecord
+from whysignal.persistence.models import (
+    DerivedFeatureRecord,
+    EvidenceRefRecord,
+    InvestigationAttemptRecord,
+    SignalRecord,
+)
 from whysignal.persistence.repositories import MarketObservationRepository
 from whysignal.rules.models import ShortCrowdingConfig
 from whysignal.rules.short_crowding import ShortCrowdingRule
@@ -139,14 +151,14 @@ async def test_matching_candidate_is_investigated_with_real_pg_and_semantica(
     assert signal.idempotency_key == rule_result.idempotency_key
     assert signal.snapshot["rule_config"]["validation_status"] == "UNVALIDATED_DEMO_DEFAULT"
     assert len(signal.snapshot["conditions"]) == 4
-    assert outcome.result.decision == "NOTIFY"
+    assert outcome.result is not None and outcome.result.decision == "NOTIFY"
     assert outcome.decision_ref is not None
-    assert feature_count == 2
-    assert ref_count == 11  # 8 observations + feature + candidate + decision
+    assert feature_count == 1
+    assert ref_count == 15  # 8 observations + feature + 4 conditions + candidate + decision
     assert evidence.verify_integrity(outcome.decision_ref).valid is True
     assert len(
         evidence.get_lineage(outcome.decision_ref).related_ids(EvidenceRelationType.USED)
-    ) == 10
+    ) == 14
 
 
 @pytest.mark.asyncio
@@ -173,7 +185,7 @@ async def test_model_timeout_becomes_persisted_inconclusive_decision(
     )
 
     assert outcome.status == SignalStatus.INCONCLUSIVE
-    assert outcome.result.counter_evidence == []
+    assert outcome.result is not None and outcome.result.counter_evidence == []
     assert "MODEL_TIMEOUT" in outcome.result.explanation
     assert outcome.decision_ref is not None
     assert evidence.verify_integrity(outcome.decision_ref).valid is True
@@ -216,21 +228,23 @@ async def test_invalid_model_outputs_fail_closed_before_terminal_status(
     )
 
     assert outcome.status == SignalStatus.INCONCLUSIVE
-    assert outcome.result.decision == "INCONCLUSIVE"
+    assert outcome.result is not None and outcome.result.decision == "INCONCLUSIVE"
     assert outcome.result.counter_evidence == []
     assert "INVALID_MODEL_OUTPUT" in outcome.result.explanation
     assert outcome.decision_ref is not None
     assert evidence.verify_integrity(outcome.decision_ref).valid is True
 
 
-@pytest.mark.parametrize("failure_boundary", ["record_decision", "flush"])
+@pytest.mark.parametrize(
+    "failure_boundary", ["record_decision", "internal_flush", "flush"]
+)
 @pytest.mark.asyncio
-async def test_semantica_decision_failure_never_reaches_notified(
+async def test_semantica_decision_failure_stays_pending_and_resumes_without_model_retry(
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     failure_boundary: str,
 ) -> None:
-    """AgentDecision 写入或显式 flush 任一失败，信号都只能失败关闭。"""
+    """AgentDecision/flush 暂态失败保持 pending，恢复时不重复调用模型。"""
     snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
     await _persist_snapshots(session_factory, snapshots)
     real_adapter = SemanticaAdapter(
@@ -238,10 +252,11 @@ async def test_semantica_decision_failure_never_reaches_notified(
         tmp_path / "agent_state",
     )
     evidence = FailingEvidencePort(real_adapter, failure_boundary)
+    model = CountingFakeProvider()
     service = SignalInvestigationService(
         session_factory,
         evidence,
-        FakeInvestigationProvider(),
+        model,
     )
 
     outcome = await service.investigate(
@@ -263,12 +278,23 @@ async def test_semantica_decision_failure_never_reaches_notified(
         )
 
     assert signal is not None
-    assert signal.status == SignalStatus.INCONCLUSIVE
-    assert outcome.status == SignalStatus.INCONCLUSIVE
+    assert signal.status == SignalStatus.INVESTIGATING
+    assert outcome.status == SignalStatus.INVESTIGATING
+    assert outcome.pending is True
     assert outcome.decision_ref is None
-    assert outcome.result.decision == "INCONCLUSIVE"
-    assert "SEMANTICA_DECISION_FAILURE" in outcome.result.explanation
+    assert outcome.result is not None and outcome.result.decision == "NOTIFY"
     assert decision_ref_count == 0
+
+    recovered = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert recovered.status == SignalStatus.NOTIFIED
+    assert recovered.decision_ref is not None
+    assert model.calls == 1
 
 
 @pytest.mark.asyncio
@@ -304,10 +330,215 @@ async def test_retry_reuses_terminal_signal_without_duplicate_model_or_evidence(
     assert retry == first
     assert model.calls == 1
     assert signal_count == 1
-    assert feature_count == 2
-    assert ref_count == 11
+    assert feature_count == 1
+    assert ref_count == 15
     assert first.decision_ref is not None
     assert evidence.verify_integrity(first.decision_ref).valid is True
+
+
+@pytest.mark.asyncio
+async def test_retry_after_model_commit_crash_does_not_call_model_twice(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """模型结果短事务提交后崩溃，重试必须从持久化 phase 继续。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    model = CountingFakeProvider()
+    fault = FailOnceAt("AFTER_MODEL_COMMIT")
+    service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        fault_injector=fault,
+    )
+
+    with pytest.raises(RuntimeError, match="AFTER_MODEL_COMMIT"):
+        await service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+        signal = await session.scalar(select(SignalRecord))
+        assert attempt is not None
+        attempt.lease_owner = "dead-worker"
+        attempt.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+    assert attempt.phase == "MODEL_COMPLETED"
+    assert attempt.validated_result is not None
+    assert signal is not None and signal.status == SignalStatus.INVESTIGATING
+
+    restarted_service = SignalInvestigationService(session_factory, evidence, model)
+    outcome = await restarted_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert outcome.status == SignalStatus.NOTIFIED
+    assert outcome.decision_ref is not None
+    assert model.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("failure_phase", "persisted_phase"),
+    [
+        ("AFTER_SEMANTICA_WRITE", "MODEL_COMPLETED"),
+        ("BEFORE_FINAL_COMMIT", "DECISION_RECORDED"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_retry_after_later_saga_crashes_converges_same_decision(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    failure_phase: str,
+    persisted_phase: str,
+) -> None:
+    """Semantica 写后或最终 PG 提交前崩溃，均从已提交 phase 幂等收敛。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    model = CountingFakeProvider()
+    service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        fault_injector=FailOnceAt(failure_phase),
+    )
+
+    with pytest.raises(RuntimeError, match=failure_phase):
+        await service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+        signal = await session.scalar(select(SignalRecord))
+    assert attempt is not None and attempt.phase == persisted_phase
+    assert signal is not None and signal.status == SignalStatus.INVESTIGATING
+
+    recovered = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    terminal_retry = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert recovered.status == SignalStatus.NOTIFIED
+    assert terminal_retry.decision_ref == recovered.decision_ref
+    assert model.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_two_connections_share_one_model_call_and_converge_terminal(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """两个 worker 竞争同一候选时，活动租约只允许一个模型调用。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    model = BlockingCountingProvider()
+    first_service = SignalInvestigationService(session_factory, evidence, model)
+    second_service = SignalInvestigationService(session_factory, evidence, model)
+    first_task = asyncio.create_task(
+        first_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await model.started.wait()
+
+    competing = await second_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    model.release.set()
+    first = await first_task
+    converged = await second_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert competing.status == SignalStatus.INVESTIGATING and competing.pending
+    assert first.status == converged.status == SignalStatus.NOTIFIED
+    assert first.decision_ref == converged.decision_ref
+    assert model.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("counter_count", "expected_status"),
+    [
+        (0, SignalStatus.NOTIFIED),
+        (5, SignalStatus.INCONCLUSIVE),
+        (6, SignalStatus.SUPPRESSED),
+    ],
+)
+@pytest.mark.asyncio
+async def test_full_service_fake_provider_reaches_all_three_terminal_decisions(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    counter_count: int,
+    expected_status: SignalStatus,
+) -> None:
+    """真实 COUNTER 上下文数量驱动 Fake 的三种裁决，引用均来自白名单。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        FakeInvestigationProvider(),
+        context_source=StaticCounterContext(counter_count, as_of),
+    )
+
+    outcome = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert outcome.status == expected_status
+    assert outcome.result is not None
+    cited = {
+        ref
+        for claim in (
+            *outcome.result.confirmed_facts,
+            *outcome.result.supporting_evidence,
+            *outcome.result.counter_evidence,
+        )
+        for ref in claim.evidence_refs
+    }
+    async with session_factory() as session:
+        persisted = set(
+            await session.scalars(
+                select(EvidenceRefRecord.entity_id).where(
+                    EvidenceRefRecord.signal_id == outcome.signal_id
+                )
+            )
+        )
+    assert cited <= persisted
 
 
 def _matched_rule_inputs() -> tuple[
@@ -490,6 +721,7 @@ class FailingEvidencePort:
     def __init__(self, delegate: SemanticaAdapter, failure_boundary: str) -> None:
         self._delegate = delegate
         self._failure_boundary = failure_boundary
+        self._failed = False
 
     def record_observation(self, observation: EvidenceObservation) -> EvidenceRef:
         """观察证据仍由真实 adapter 保存。"""
@@ -503,15 +735,49 @@ class FailingEvidencePort:
         """派生证据仍由真实 adapter 保存。"""
         return self._delegate.record_derivation(feature, source_refs)
 
+    def record_rule_condition(
+        self,
+        condition: EvidenceRuleCondition,
+        feature_ref: EvidenceRef,
+    ) -> EvidenceRef:
+        """规则条件仍由真实 adapter 保存。"""
+        return self._delegate.record_rule_condition(condition, feature_ref)
+
+    def record_candidate(
+        self,
+        candidate: EvidenceSignalCandidate,
+        feature_ref: EvidenceRef,
+        condition_refs: tuple[EvidenceRef, ...] | list[EvidenceRef],
+    ) -> EvidenceRef:
+        """候选实体仍由真实 adapter 保存。"""
+        return self._delegate.record_candidate(candidate, feature_ref, condition_refs)
+
     def record_decision(
         self,
         decision: EvidenceDecision,
+        parent_ref: EvidenceRef,
         used_refs: tuple[EvidenceRef, ...] | list[EvidenceRef],
     ) -> EvidenceRef:
         """按测试边界在决策写前失败，否则执行真实写入。"""
-        if self._failure_boundary == "record_decision":
+        if self._failure_boundary == "record_decision" and not self._failed:
+            self._failed = True
             raise OSError("injected record_decision failure")
-        return self._delegate.record_decision(decision, used_refs)
+        if self._failure_boundary == "internal_flush" and not self._failed:
+            original_flush = self._delegate.flush
+
+            def fail_internal_flush() -> None:
+                """在 adapter.record_decision 内部的首次 flush 注入故障。"""
+                self._failed = True
+                raise OSError("injected internal flush failure")
+
+            self._delegate.flush = fail_internal_flush  # type: ignore[method-assign]
+            try:
+                return self._delegate.record_decision(
+                    decision, parent_ref, used_refs
+                )
+            finally:
+                self._delegate.flush = original_flush  # type: ignore[method-assign]
+        return self._delegate.record_decision(decision, parent_ref, used_refs)
 
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:
         """委托读取真实依据链。"""
@@ -532,7 +798,8 @@ class FailingEvidencePort:
 
     def flush(self) -> None:
         """按测试边界在显式 state flush 时失败。"""
-        if self._failure_boundary == "flush":
+        if self._failure_boundary == "flush" and not self._failed:
+            self._failed = True
             raise OSError("injected flush failure")
         self._delegate.flush()
 
@@ -548,3 +815,63 @@ class CountingFakeProvider:
         """计数后返回确定性结果。"""
         self.calls += 1
         return await self._delegate.investigate(request)
+
+
+class BlockingCountingProvider:
+    """在模型边界暂停，稳定暴露第二连接的活动租约竞争。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self._delegate = FakeInvestigationProvider()
+
+    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+        """记录调用并等待测试释放，再返回确定性结果。"""
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return await self._delegate.investigate(request)
+
+
+class StaticCounterContext:
+    """生成指定数量、具备稳定实体 ID 的真实反向上下文。"""
+
+    def __init__(self, count: int, as_of: datetime) -> None:
+        self._count = count
+        self._as_of = as_of
+
+    async def load_context(
+        self,
+        *,
+        candidate_key: str,
+        instrument: str,
+        as_of: datetime,
+    ) -> tuple[ContextEvidence, ...]:
+        """返回不晚于截止时间的反向事实，不依赖魔法字符串触发决策。"""
+        assert instrument == "BTC-USDT-SWAP"
+        assert as_of == self._as_of
+        return tuple(
+            ContextEvidence(
+                external_id=f"counter-{candidate_key}-{index}",
+                occurred_at=as_of,
+                source="test-context",
+                fact=f"反向上下文样本 {index} 在 as_of 时存在。",
+                role="COUNTER",
+            )
+            for index in range(self._count)
+        )
+
+
+class FailOnceAt:
+    """只在指定已提交 phase 后注入一次进程崩溃。"""
+
+    def __init__(self, phase: str) -> None:
+        self._phase = phase
+        self._failed = False
+
+    def __call__(self, phase: str) -> None:
+        """首次命中指定边界时抛出异常，后续重试正常。"""
+        if phase == self._phase and not self._failed:
+            self._failed = True
+            raise RuntimeError(f"injected crash at {phase}")

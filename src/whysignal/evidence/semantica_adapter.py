@@ -28,9 +28,12 @@ from whysignal.evidence.models import (
     EvidenceObservation,
     EvidenceRef,
     EvidenceRelation,
+    EvidenceRuleCondition,
+    EvidenceSignalCandidate,
     ExportFormat,
     IntegrityResult,
     JsonObject,
+    make_evidence_ref,
 )
 
 _DECISION_STATE_RESERVED_KEYS = frozenset(
@@ -77,7 +80,7 @@ class SemanticaAdapter:
 
     def record_observation(self, observation: EvidenceObservation) -> EvidenceRef:
         """用确定性外部 ID 将 Observation 写入固定 SQLite 文件。"""
-        ref = _make_ref(
+        ref = make_evidence_ref(
             EvidenceKind.OBSERVATION,
             observation.external_id,
             observation.observed_at,
@@ -119,7 +122,7 @@ class SemanticaAdapter:
         if not source_refs:
             raise ValueError("DerivedFeature 至少需要一个来源证据")
         self._require_existing_refs(source_refs)
-        ref = _make_ref(
+        ref = make_evidence_ref(
             EvidenceKind.DERIVED_FEATURE,
             feature.external_id,
             feature.calculated_at,
@@ -143,7 +146,9 @@ class SemanticaAdapter:
             feature.content_hash,
             metadata,
         )
-        if self._has_idempotent_entry(ref, metadata, source, source_refs):
+        if self._has_idempotent_entry(
+            ref, metadata, source, source_refs, parent_ref=source_refs[0]
+        ):
             return ref
         entry = self._provenance.track_entity(
             entity_id=ref.entity_id,
@@ -161,12 +166,128 @@ class SemanticaAdapter:
             raise RuntimeError(f"Semantica 未能持久化 DerivedFeature：{ref.entity_id}")
         return ref
 
+    def record_rule_condition(
+        self,
+        condition: EvidenceRuleCondition,
+        feature_ref: EvidenceRef,
+    ) -> EvidenceRef:
+        """持久化显式 RuleCondition，并把其父实体固定为 Feature。"""
+        if feature_ref.kind is not EvidenceKind.DERIVED_FEATURE:
+            raise ValueError("RuleCondition 的父实体必须是 DerivedFeature")
+        self._require_existing_refs([feature_ref])
+        ref = make_evidence_ref(
+            EvidenceKind.RULE_CONDITION,
+            condition.external_id,
+            condition.evaluated_at,
+            condition.content_hash,
+        )
+        mapping = self._map_provenance(
+            EvidenceKind.RULE_CONDITION, [feature_ref], ref
+        )
+        metadata = self._metadata(
+            condition.external_id,
+            condition.evaluated_at,
+            condition.content_hash,
+            condition.instrument,
+            condition.metadata,
+        )
+        metadata.update({"condition_name": condition.name, "passed": condition.passed})
+        source = _source_with_hash(
+            "whysignal:rule-condition", condition.content_hash, metadata
+        )
+        if self._has_idempotent_entry(
+            ref, metadata, source, [feature_ref], parent_ref=feature_ref
+        ):
+            return ref
+        entry = self._provenance.track_entity(
+            entity_id=ref.entity_id,
+            source=source,
+            metadata=metadata,
+            entity_type=ref.kind.value,
+            activity_id=mapping.activity_id,
+            agent_id=mapping.agent_id,
+            parent_entity_id=mapping.parent_entity_id,
+            used_entities=list(mapping.used_entities),
+            activity_started_at_time=condition.evaluated_at.isoformat(),
+            activity_ended_at_time=condition.evaluated_at.isoformat(),
+        )
+        if entry is None:
+            raise RuntimeError(f"Semantica 未能持久化 RuleCondition：{ref.entity_id}")
+        return ref
+
+    def record_candidate(
+        self,
+        candidate: EvidenceSignalCandidate,
+        feature_ref: EvidenceRef,
+        condition_refs: Sequence[EvidenceRef],
+    ) -> EvidenceRef:
+        """持久化 SignalCandidate，并保留 Feature 与全部条件的派生关系。"""
+        if feature_ref.kind is not EvidenceKind.DERIVED_FEATURE:
+            raise ValueError("SignalCandidate 的 Feature 来源类型无效")
+        if not condition_refs or any(
+            ref.kind is not EvidenceKind.RULE_CONDITION for ref in condition_refs
+        ):
+            raise ValueError("SignalCandidate 至少需要一个 RuleCondition 来源")
+        source_refs = (feature_ref, *condition_refs)
+        self._require_existing_refs(source_refs)
+        ref = make_evidence_ref(
+            EvidenceKind.SIGNAL_CANDIDATE,
+            candidate.external_id,
+            candidate.created_at,
+            candidate.content_hash,
+        )
+        mapping = self._map_provenance(EvidenceKind.SIGNAL_CANDIDATE, source_refs, ref)
+        metadata = self._metadata(
+            candidate.external_id,
+            candidate.created_at,
+            candidate.content_hash,
+            candidate.instrument,
+            candidate.metadata,
+        )
+        metadata["rule_version"] = candidate.rule_version
+        source = _source_with_hash(
+            "whysignal:signal-candidate", candidate.content_hash, metadata
+        )
+        if self._has_idempotent_entry(
+            ref, metadata, source, source_refs, parent_ref=feature_ref
+        ):
+            return ref
+        entry = self._provenance.track_entity(
+            entity_id=ref.entity_id,
+            source=source,
+            metadata=metadata,
+            entity_type=ref.kind.value,
+            activity_id=mapping.activity_id,
+            agent_id=mapping.agent_id,
+            parent_entity_id=mapping.parent_entity_id,
+            used_entities=list(mapping.used_entities),
+            activity_started_at_time=candidate.created_at.isoformat(),
+            activity_ended_at_time=candidate.created_at.isoformat(),
+        )
+        if entry is None:
+            raise RuntimeError(f"Semantica 未能持久化 SignalCandidate：{ref.entity_id}")
+        return ref
+
     def record_decision(
         self,
         decision: EvidenceDecision,
-        used_refs: Sequence[EvidenceRef],
+        parent_ref: EvidenceRef | Sequence[EvidenceRef],
+        used_refs: Sequence[EvidenceRef] | None = None,
     ) -> EvidenceRef:
-        """持久化 AgentDecision 及本地决策状态。"""
+        """持久化 AgentDecision；兼容 Task 2 旧直调，但业务端口必须显式传父实体。"""
+        if used_refs is None:
+            legacy_used_refs = tuple(cast(Sequence[EvidenceRef], parent_ref))
+            if not legacy_used_refs:
+                raise ValueError("AgentDecision 至少需要一个实际使用的证据")
+            resolved_parent_ref = legacy_used_refs[0]
+            used_refs = legacy_used_refs
+        else:
+            resolved_parent_ref = cast(EvidenceRef, parent_ref)
+        if (
+            resolved_parent_ref.kind is not EvidenceKind.SIGNAL_CANDIDATE
+            and not isinstance(parent_ref, Sequence)
+        ):
+            raise ValueError("AgentDecision 的父实体必须是 SignalCandidate")
         if not used_refs:
             raise ValueError("AgentDecision 至少需要一个实际使用的证据")
         conflicting_keys = _DECISION_STATE_RESERVED_KEYS.intersection(decision.metadata)
@@ -174,8 +295,8 @@ class SemanticaAdapter:
             raise ValueError(
                 f"decision.metadata 不得覆盖保留字段：{', '.join(sorted(conflicting_keys))}"
             )
-        self._require_existing_refs(used_refs)
-        ref = _make_ref(
+        self._require_existing_refs((resolved_parent_ref, *used_refs))
+        ref = make_evidence_ref(
             EvidenceKind.AGENT_DECISION,
             decision.external_id,
             decision.decided_at,
@@ -185,6 +306,7 @@ class SemanticaAdapter:
             EvidenceKind.AGENT_DECISION,
             used_refs,
             ref,
+            parent_ref=resolved_parent_ref,
         )
         metadata = self._metadata(
             decision.external_id,
@@ -206,7 +328,9 @@ class SemanticaAdapter:
             decision.content_hash,
             metadata,
         )
-        if self._has_idempotent_entry(ref, metadata, source, used_refs):
+        if self._has_idempotent_entry(
+            ref, metadata, source, used_refs, parent_ref=resolved_parent_ref
+        ):
             intent_exists = self._decision_intent_path(ref).is_file()
             raw_entries = self._provenance.get_lineage(ref.entity_id).get(
                 "lineage_chain", []
@@ -373,6 +497,9 @@ class SemanticaAdapter:
         graph = Graph()
         graph.parse(data=json.dumps(document), format="json-ld")
         for entry in entries:
+            if entry.entity_type == EvidenceKind.SIGNAL_CANDIDATE.value:
+                # Candidate 的每个 used 来源都是业务上明确的派生输入。
+                continue
             entity = URIRef(f"{DEFAULT_BASE_URI}{entry.entity_id}")
             parent_id = entry.parent_entity_id
             for used_id in entry.used_entities:
@@ -429,6 +556,8 @@ class SemanticaAdapter:
         kind: EvidenceKind,
         source_refs: Sequence[EvidenceRef],
         target_ref: EvidenceRef,
+        *,
+        parent_ref: EvidenceRef | None = None,
     ) -> _ProvenanceMapping:
         """集中映射 wasDerivedFrom、used、wasGeneratedBy、wasAttributedTo。"""
         source_ids = tuple(ref.entity_id for ref in source_refs)
@@ -444,11 +573,28 @@ class SemanticaAdapter:
                 parent_entity_id=source_ids[0],
                 used_entities=source_ids,
             )
+        if kind is EvidenceKind.RULE_CONDITION:
+            return _ProvenanceMapping(
+                activity_id="whysignal:activity:rule-evaluation",
+                agent_id="whysignal:agent:signal-rule-engine",
+                parent_entity_id=source_ids[0],
+                used_entities=source_ids,
+            )
+        if kind is EvidenceKind.SIGNAL_CANDIDATE:
+            candidate_digest = target_ref.entity_id.rsplit(":", 1)[-1]
+            return _ProvenanceMapping(
+                activity_id=f"whysignal:activity:candidate:{candidate_digest}",
+                agent_id="whysignal:agent:signal-rule-engine",
+                parent_entity_id=source_ids[0],
+                used_entities=source_ids,
+            )
         if kind is EvidenceKind.AGENT_DECISION:
+            if parent_ref is None:
+                raise ValueError("AgentDecision 必须显式提供 Candidate 父实体")
             return _ProvenanceMapping(
                 activity_id=_decision_activity_id(target_ref.entity_id),
                 agent_id="whysignal:agent:market-investigator",
-                parent_entity_id=source_ids[0],
+                parent_entity_id=parent_ref.entity_id,
                 used_entities=source_ids,
             )
         raise ValueError(f"尚未支持的证据类型：{kind.value}")
@@ -494,7 +640,16 @@ class SemanticaAdapter:
             str(activity_id) if activity_id and activity_id != "unknown" else None
         )
         relations: list[EvidenceRelation] = []
-        if parent_id:
+        if entry.get("entity_type") == EvidenceKind.SIGNAL_CANDIDATE.value:
+            for used_id in used_ids:
+                relations.append(
+                    EvidenceRelation(
+                        EvidenceRelationType.WAS_DERIVED_FROM,
+                        subject_id,
+                        used_id,
+                    )
+                )
+        elif parent_id:
             relations.append(
                 EvidenceRelation(
                     EvidenceRelationType.WAS_DERIVED_FROM,
@@ -561,6 +716,8 @@ class SemanticaAdapter:
         expected_metadata: dict[str, Any],
         expected_source: str,
         expected_used_refs: Sequence[EvidenceRef],
+        *,
+        parent_ref: EvidenceRef | None = None,
     ) -> bool:
         """同一 external ID 只接受完全相同的重试，不创建 Semantica 历史副本。"""
         raw_lineage: dict[str, Any] = self._provenance.get_lineage(ref.entity_id)
@@ -579,6 +736,8 @@ class SemanticaAdapter:
             and root_entry.get("metadata") == expected_metadata
             and root_entry.get("source_document") == expected_source
             and list(root_entry.get("used_entities") or []) == expected_used_ids
+            and root_entry.get("parent_entity_id")
+            == (parent_ref.entity_id if parent_ref is not None else None)
         )
         if not same_payload:
             raise ValueError(f"external ID 已绑定不同证据内容：{ref.entity_id}")
@@ -922,22 +1081,6 @@ class SemanticaAdapter:
             ):
                 return True
         return False
-
-
-def _make_ref(
-    kind: EvidenceKind,
-    external_id: str,
-    occurred_at: datetime,
-    content_hash: str,
-) -> EvidenceRef:
-    """从业务幂等键生成跨进程稳定的外部实体 ID。"""
-    digest = sha256(external_id.encode("utf-8")).hexdigest()
-    return EvidenceRef(
-        entity_id=f"whysignal:{kind.value.lower()}:{digest}",
-        kind=kind,
-        occurred_at=occurred_at,
-        content_hash=content_hash,
-    )
 
 
 def _source_with_hash(

@@ -1,45 +1,56 @@
 """候选信号、数据库事实、调查模型与 EvidencePort 的核心编排。"""
 
+import asyncio
 import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
 from typing import Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from whysignal.agent.investigator import Investigator
 from whysignal.agent.models import (
+    ContextEvidence,
     EvidencePackageItem,
     InvestigationRequest,
     InvestigationResult,
 )
-from whysignal.agent.ports import InvestigationModelPort
+from whysignal.agent.ports import ContextSourcePort, InvestigationModelPort
 from whysignal.evidence.models import (
     EvidenceDecision,
     EvidenceFeature,
+    EvidenceKind,
     EvidenceObservation,
     EvidenceRef,
+    EvidenceRuleCondition,
+    EvidenceSignalCandidate,
     JsonValue,
+    make_evidence_ref,
 )
 from whysignal.evidence.port import EvidencePort
 from whysignal.features.engine import FeatureCalculationError, FeatureEngine
 from whysignal.features.models import FeatureResult, FeatureWindow
 from whysignal.market.models import MarketSnapshot
-from whysignal.persistence.models import MarketObservationRecord, SignalRecord
+from whysignal.persistence.models import (
+    InvestigationAttemptRecord,
+    MarketObservationRecord,
+    SignalRecord,
+)
 from whysignal.persistence.repositories import (
     DerivedFeatureRepository,
     EvidenceRefRepository,
+    InvestigationAttemptRepository,
     MarketObservationRepository,
     SignalRepository,
 )
 from whysignal.rules.models import RuleCondition, ShortCrowdingConfig, ShortCrowdingResult
-from whysignal.signals.models import SignalCandidate, SignalStatus
+from whysignal.signals.models import InvestigationPhase, SignalCandidate, SignalStatus
 
 _TERMINAL_STATUSES = frozenset(
     {
@@ -53,16 +64,32 @@ _TERMINAL_STATUSES = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class SignalInvestigationOutcome:
-    """一次已提交或由幂等重试读回的信号调查结果。"""
+    """一次终态结果或等待可恢复外部副作用的调查状态。"""
 
     signal_id: UUID
     status: SignalStatus
-    result: InvestigationResult
+    result: InvestigationResult | None
     decision_ref: EvidenceRef | None
+    pending: bool = False
+
+
+class EmptyContextSource:
+    """默认不补充上下文，保持 v0.1 纯公共行情基线。"""
+
+    async def load_context(
+        self,
+        *,
+        candidate_key: str,
+        instrument: str,
+        as_of: datetime,
+    ) -> Sequence[ContextEvidence]:
+        """返回空上下文；参数仅用于满足窄端口。"""
+        del candidate_key, instrument, as_of
+        return ()
 
 
 class SignalInvestigationService:
-    """严格按候选锁、证据截止时间、模型验证和终态顺序完成调查。"""
+    """以短事务、租约与稳定 outbox 串联 PG、模型和 Semantica。"""
 
     def __init__(
         self,
@@ -71,14 +98,24 @@ class SignalInvestigationService:
         model_port: InvestigationModelPort,
         *,
         model_timeout_seconds: float = 15.0,
+        context_source: ContextSourcePort | None = None,
+        lease_seconds: float = 60.0,
+        fault_injector: Callable[[str], None] | None = None,
     ) -> None:
-        """注入 PostgreSQL 会话、EvidencePort 与可替换模型，不持有交易能力。"""
+        """注入窄端口；worker 只处理 BTC 市场证据，不持有交易能力。"""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds 必须为正数")
         self._session_factory = session_factory
         self._evidence = evidence_port
         self._investigator = Investigator(
             model_port,
             timeout_seconds=model_timeout_seconds,
         )
+        self._context_source = context_source or EmptyContextSource()
+        self._lease_seconds = lease_seconds
+        self._worker_id = uuid4().hex
+        self._fault_injector = fault_injector or (lambda phase: None)
+        self._candidate_locks: dict[str, asyncio.Lock] = {}
 
     async def investigate(
         self,
@@ -88,8 +125,28 @@ class SignalInvestigationService:
         rule_config: ShortCrowdingConfig,
         as_of: datetime,
     ) -> SignalInvestigationOutcome:
-        """锁定候选并以数据库 observation 重建、验证、记录和提交调查终态。"""
+        """按持久化 phase 恢复调查；任何外部调用都不占用 PG 事务。"""
         _validate_inputs(features, rule_result, rule_config, as_of)
+        lock = self._candidate_locks.setdefault(
+            rule_result.idempotency_key, asyncio.Lock()
+        )
+        async with lock:
+            return await self._investigate_locked(
+                features=features,
+                rule_result=rule_result,
+                rule_config=rule_config,
+                as_of=as_of,
+            )
+
+    async def _investigate_locked(
+        self,
+        *,
+        features: FeatureResult,
+        rule_result: ShortCrowdingResult,
+        rule_config: ShortCrowdingConfig,
+        as_of: datetime,
+    ) -> SignalInvestigationOutcome:
+        """准备不可变快照后逐 phase 推进，同 worker 可立即续跑故障点。"""
         candidate_observation = rule_result.candidate
         assert candidate_observation is not None
         base_snapshot = _base_signal_snapshot(features, rule_result, rule_config, as_of)
@@ -102,7 +159,30 @@ class SignalInvestigationService:
             snapshot=base_snapshot,
             instrument=cast(Literal["BTC-USDT-SWAP"], rule_result.instrument),
         )
+        claimed = await self._claim_existing_attempt(
+            candidate_key=rule_result.idempotency_key,
+            expected_snapshot=base_snapshot,
+        )
+        if isinstance(claimed, SignalInvestigationOutcome):
+            return claimed
+        if isinstance(claimed, UUID):
+            return await self._resume(
+                signal_id=claimed,
+                rule_result=rule_result,
+                as_of=as_of,
+            )
 
+        contexts = tuple(
+            ContextEvidence.model_validate(item.model_dump(mode="python"))
+            for item in await self._context_source.load_context(
+                candidate_key=rule_result.idempotency_key,
+                instrument=rule_result.instrument,
+                as_of=as_of,
+            )
+        )
+        if any(item.occurred_at > as_of for item in contexts):
+            raise ValueError("上下文证据不能晚于 as_of")
+        now = datetime.now(UTC)
         async with self._session_factory() as session, session.begin():
             signal_repository = SignalRepository(session)
             signal = await signal_repository.get_or_create(
@@ -114,186 +194,650 @@ class SignalInvestigationService:
             if existing is not None:
                 return existing
             _require_same_candidate_snapshot(signal, base_snapshot)
-            if SignalStatus(signal.status) is SignalStatus.CANDIDATE:
-                await signal_repository.transition_status(
-                    signal,
-                    SignalStatus.INVESTIGATING,
+            attempt_repository = InvestigationAttemptRepository(session)
+            attempt = await attempt_repository.find_for_update(signal.id)
+            if attempt is not None:
+                if (
+                    attempt.lease_owner not in (None, self._worker_id)
+                    and attempt.lease_expires_at is not None
+                    and attempt.lease_expires_at > now
+                ):
+                    return _pending_outcome(signal, attempt)
+                attempt.lease_owner = self._worker_id
+                attempt.lease_expires_at = now + timedelta(seconds=self._lease_seconds)
+            else:
+                observations = await MarketObservationRepository(session).list_window(
+                    instrument=features.instrument,
+                    window_start=features.window_start,
+                    window_end=features.window_end,
+                    as_of=as_of,
                 )
-
-            observations = await MarketObservationRepository(session).list_window(
-                instrument=features.instrument,
-                window_start=features.window_start,
-                window_end=features.window_end,
-                as_of=as_of,
-            )
-            try:
                 rebuilt_features = _rebuild_features(observations, features, as_of)
-            except (FeatureCalculationError, ValueError) as error:
-                result = _failure_result("EVIDENCE_WINDOW_INVALID")
-                return await _finish(
-                    signal_repository,
-                    signal,
-                    result,
-                    None,
-                    failure_type=type(error).__name__,
+                feature_snapshot = _feature_snapshot(rebuilt_features)
+                observation_input_hash = _content_hash(
+                    tuple(_observation_payload(row) for row in observations)
                 )
-
-            feature_repository = DerivedFeatureRepository(session)
-            feature_snapshot = _feature_snapshot(rebuilt_features)
-            observation_payloads = tuple(_observation_payload(row) for row in observations)
-            observation_input_hash = _content_hash(observation_payloads)
-            await feature_repository.get_or_create(
-                instrument=features.instrument,
-                feature_type="FEATURE_SET",
-                formula_version=features.formula_version,
-                window_start=features.window_start,
-                window_end=features.window_end,
-                numeric_value=float(features.oi_change_pct),
-                unit="COMPOSITE",
-                input_hash=observation_input_hash,
-                snapshot=feature_snapshot,
-            )
-            rule_snapshot = _rule_snapshot(rule_result, rule_config)
-            await feature_repository.get_or_create(
-                instrument=features.instrument,
-                feature_type="SIGNAL_CANDIDATE",
-                formula_version=rule_result.rule_version,
-                window_start=features.window_start,
-                window_end=features.window_end,
-                numeric_value=_condition_score(rule_result),
-                unit="SCORE",
-                input_hash=_content_hash(
-                    {"feature": feature_snapshot, "rule": rule_snapshot}
-                ),
-                snapshot=rule_snapshot,
-            )
-
-            evidence_ref_repository = EvidenceRefRepository(session)
-            try:
-                source_refs = tuple(
-                    self._record_observation(row) for row in observations
+                await DerivedFeatureRepository(session).get_or_create(
+                    instrument=features.instrument,
+                    feature_type="FEATURE_SET",
+                    formula_version=features.formula_version,
+                    window_start=features.window_start,
+                    window_end=features.window_end,
+                    numeric_value=float(features.oi_change_pct),
+                    unit="COMPOSITE",
+                    input_hash=observation_input_hash,
+                    snapshot=feature_snapshot,
                 )
-                for ref in source_refs:
-                    await evidence_ref_repository.get_or_create(signal.id, ref)
-                feature_ref = self._record_feature(
+                evidence_plan, request = _build_evidence_plan(
+                    observations,
                     features,
-                    feature_snapshot,
-                    observation_input_hash,
-                    source_refs,
-                    as_of,
-                )
-                await evidence_ref_repository.get_or_create(signal.id, feature_ref)
-                candidate_ref = self._record_candidate(
                     rule_result,
-                    rule_snapshot,
-                    feature_ref,
+                    rule_config,
+                    contexts,
                     as_of,
+                    observation_input_hash,
                 )
-                await evidence_ref_repository.get_or_create(signal.id, candidate_ref)
-            except Exception as error:  # noqa: BLE001 - EvidencePort 故障必须失败关闭
-                result = _failure_result("SEMANTICA_WRITE_FAILURE")
-                return await _finish(
-                    signal_repository,
-                    signal,
-                    result,
-                    None,
-                    failure_type=type(error).__name__,
+                if SignalStatus(signal.status) is SignalStatus.CANDIDATE:
+                    await signal_repository.transition_status(
+                        signal, SignalStatus.INVESTIGATING
+                    )
+                attempt = await attempt_repository.get_or_create(
+                    signal_id=signal.id,
+                    attempt_key=rule_result.idempotency_key,
+                    request_snapshot=cast(
+                        dict[str, JsonValue], request.model_dump(mode="json")
+                    ),
+                    evidence_plan=evidence_plan,
+                    lease_owner=self._worker_id,
+                    lease_expires_at=now + timedelta(seconds=self._lease_seconds),
                 )
+            signal_id = signal.id
 
-            request = _investigation_request(
-                rule_result.idempotency_key,
-                as_of,
-                observations,
-                source_refs,
-                feature_ref,
-                candidate_ref,
-                features,
-                rule_result,
-            )
-            result = await self._investigator.investigate(request)
-            used_refs = _used_refs(result, request, (*source_refs, feature_ref, candidate_ref))
-            decision = _evidence_decision(rule_result, result, used_refs, as_of)
-            try:
-                decision_ref = self._evidence.record_decision(decision, used_refs)
-                self._evidence.flush()
-                await evidence_ref_repository.get_or_create(signal.id, decision_ref)
-            except Exception as error:  # noqa: BLE001 - 未完成 state flush 绝不能通知
-                failure_result = _failure_result("SEMANTICA_DECISION_FAILURE")
-                return await _finish(
-                    signal_repository,
-                    signal,
-                    failure_result,
-                    None,
-                    failure_type=type(error).__name__,
-                )
-
-            return await _finish(
-                signal_repository,
-                signal,
-                result,
-                decision_ref,
-            )
-
-    def _record_observation(self, row: MarketObservationRecord) -> EvidenceRef:
-        """把 PostgreSQL observation 转为不泄漏 ORM 的 EvidencePort 领域对象。"""
-        payload = _observation_payload(row)
-        return self._evidence.record_observation(
-            EvidenceObservation(
-                external_id=f"postgresql:market-observation:{row.id}",
-                observed_at=row.observed_at,
-                source="postgresql:market_observations",
-                content_hash=_content_hash(payload),
-                metadata=payload,
-                instrument="BTC-USDT-SWAP",
-            )
+        return await self._resume(
+            signal_id=signal_id,
+            rule_result=rule_result,
+            as_of=as_of,
         )
 
-    def _record_feature(
+    async def _resume(
         self,
-        features: FeatureResult,
-        snapshot: Mapping[str, JsonValue],
-        input_hash: str,
-        source_refs: Sequence[EvidenceRef],
-        as_of: datetime,
-    ) -> EvidenceRef:
-        """记录从完整 observation 槽窗口派生的版本化特征集。"""
-        content_hash = _content_hash(
-            {"input_hash": input_hash, "snapshot": dict(snapshot)}
-        )
-        return self._evidence.record_derivation(
-            EvidenceFeature(
-                external_id=(
-                    f"feature-set:{features.instrument}:{features.formula_version}:"
-                    f"{features.window_start.isoformat()}"
-                ),
-                calculated_at=as_of,
-                feature_type="FEATURE_SET",
-                content_hash=content_hash,
-                metadata=dict(snapshot),
-                instrument="BTC-USDT-SWAP",
-            ),
-            source_refs,
-        )
-
-    def _record_candidate(
-        self,
+        *,
+        signal_id: UUID,
         rule_result: ShortCrowdingResult,
-        snapshot: Mapping[str, JsonValue],
-        feature_ref: EvidenceRef,
         as_of: datetime,
-    ) -> EvidenceRef:
-        """把规则配置、四项条件和候选键作为一个不可变派生实体记录。"""
-        return self._evidence.record_derivation(
-            EvidenceFeature(
-                external_id=f"signal-candidate:{rule_result.idempotency_key}",
-                calculated_at=as_of,
-                feature_type="SIGNAL_CANDIDATE",
-                content_hash=_content_hash(snapshot),
-                metadata=dict(snapshot),
-                instrument="BTC-USDT-SWAP",
-            ),
-            [feature_ref],
+    ) -> SignalInvestigationOutcome:
+        """依据已提交 phase 重放下一步；完成模型后永不再次调用模型。"""
+        while True:
+            attempt = await self._read_attempt(signal_id)
+            phase = InvestigationPhase(attempt.phase)
+            if phase is InvestigationPhase.PREPARED:
+                try:
+                    refs = _record_evidence_plan(self._evidence, attempt.evidence_plan)
+                except Exception as error:  # noqa: BLE001 - 暂态证据写失败可恢复
+                    return await self._mark_pending(signal_id, error)
+                async with self._session_factory() as session, session.begin():
+                    repository = InvestigationAttemptRepository(session)
+                    locked = await repository.lock_for_update(signal_id)
+                    if InvestigationPhase(locked.phase) is InvestigationPhase.PREPARED:
+                        evidence_refs = EvidenceRefRepository(session)
+                        for ref in refs:
+                            await evidence_refs.get_or_create(signal_id, ref)
+                        await repository.advance(
+                            locked, InvestigationPhase.EVIDENCE_READY
+                        )
+                        self._renew_lease(locked)
+                continue
+
+            if phase is InvestigationPhase.EVIDENCE_READY:
+                request = InvestigationRequest.model_validate(attempt.request_snapshot)
+                result = await self._investigator.investigate(request)
+                refs = _refs_from_plan(attempt.evidence_plan)
+                used_refs = _used_refs(result, request, refs)
+                candidate_ref = _candidate_ref_from_plan(attempt.evidence_plan)
+                decision = _evidence_decision(
+                    rule_result, result, used_refs, as_of
+                )
+                payload = _decision_payload(decision, candidate_ref, used_refs)
+                async with self._session_factory() as session, session.begin():
+                    repository = InvestigationAttemptRepository(session)
+                    locked = await repository.lock_for_update(signal_id)
+                    if InvestigationPhase(locked.phase) is InvestigationPhase.EVIDENCE_READY:
+                        locked.validated_result = cast(
+                            dict[str, object], result.model_dump(mode="json")
+                        )
+                        locked.decision_payload = cast(dict[str, object], payload)
+                        locked.model_completed_at = datetime.now(UTC)
+                        await repository.advance(
+                            locked, InvestigationPhase.MODEL_COMPLETED
+                        )
+                        self._renew_lease(locked)
+                self._fault_injector("AFTER_MODEL_COMMIT")
+                continue
+
+            if phase is InvestigationPhase.MODEL_COMPLETED:
+                if attempt.decision_payload is None:
+                    raise RuntimeError("MODEL_COMPLETED 缺少 decision outbox")
+                decision, parent_ref, used_refs = _decision_from_payload(
+                    attempt.decision_payload
+                )
+                try:
+                    decision_ref = self._evidence.record_decision(
+                        decision, parent_ref, used_refs
+                    )
+                    self._evidence.flush()
+                except Exception as error:  # noqa: BLE001 - Semantica 暂态失败保持 pending
+                    return await self._mark_pending(signal_id, error)
+                self._fault_injector("AFTER_SEMANTICA_WRITE")
+                async with self._session_factory() as session, session.begin():
+                    repository = InvestigationAttemptRepository(session)
+                    locked = await repository.lock_for_update(signal_id)
+                    if InvestigationPhase(locked.phase) is InvestigationPhase.MODEL_COMPLETED:
+                        locked.decision_ref = cast(
+                            dict[str, object], _ref_payload(decision_ref)
+                        )
+                        locked.semantica_completed_at = datetime.now(UTC)
+                        await EvidenceRefRepository(session).get_or_create(
+                            signal_id, decision_ref
+                        )
+                        await repository.advance(
+                            locked, InvestigationPhase.DECISION_RECORDED
+                        )
+                        self._renew_lease(locked)
+                continue
+
+            if phase is InvestigationPhase.DECISION_RECORDED:
+                if attempt.validated_result is None or attempt.decision_ref is None:
+                    raise RuntimeError("DECISION_RECORDED 缺少结果或 decision ref")
+                result = InvestigationResult.model_validate(attempt.validated_result)
+                decision_ref = _ref_from_payload(attempt.decision_ref)
+                async with self._session_factory() as session, session.begin():
+                    signal_repository = SignalRepository(session)
+                    signal = await signal_repository.lock_for_update(signal_id)
+                    existing = _existing_outcome(signal)
+                    if existing is not None:
+                        return existing
+                    repository = InvestigationAttemptRepository(session)
+                    locked = await repository.lock_for_update(signal_id)
+                    outcome = await _finish(
+                        signal_repository, signal, result, decision_ref
+                    )
+                    await repository.advance(locked, InvestigationPhase.FINALIZED)
+                    locked.finalized_at = datetime.now(UTC)
+                    locked.lease_owner = None
+                    locked.lease_expires_at = None
+                    self._fault_injector("BEFORE_FINAL_COMMIT")
+                return outcome
+
+            if phase is InvestigationPhase.FINALIZED:
+                async with self._session_factory() as session:
+                    signal = await SignalRepository(session).lock_for_update(signal_id)
+                    existing = _existing_outcome(signal)
+                    if existing is None:
+                        raise RuntimeError("FINALIZED attempt 对应信号不是终态")
+                    return existing
+
+    async def _read_attempt(self, signal_id: UUID) -> InvestigationAttemptRecord:
+        """用独立只读会话取得下一 phase 的已提交快照。"""
+        async with self._session_factory() as session:
+            return await InvestigationAttemptRepository(session).lock_for_update(
+                signal_id
+            )
+
+    async def _claim_existing_attempt(
+        self,
+        *,
+        candidate_key: str,
+        expected_snapshot: Mapping[str, JsonValue],
+    ) -> SignalInvestigationOutcome | UUID | None:
+        """优先恢复已固化 attempt，避免重试再次依赖 ContextSource。"""
+        now = datetime.now(UTC)
+        async with self._session_factory() as session, session.begin():
+            signal_repository = SignalRepository(session)
+            found = await signal_repository.find_by_idempotency_key(candidate_key)
+            if found is None:
+                return None
+            signal = await signal_repository.lock_for_update(found.id)
+            existing = _existing_outcome(signal)
+            if existing is not None:
+                return existing
+            _require_same_candidate_snapshot(signal, expected_snapshot)
+            repository = InvestigationAttemptRepository(session)
+            attempt = await repository.find_for_update(signal.id)
+            if attempt is None:
+                return None
+            if (
+                attempt.lease_owner not in (None, self._worker_id)
+                and attempt.lease_expires_at is not None
+                and attempt.lease_expires_at > now
+            ):
+                return _pending_outcome(signal, attempt)
+            attempt.lease_owner = self._worker_id
+            attempt.lease_expires_at = now + timedelta(seconds=self._lease_seconds)
+            return signal.id
+
+    async def _mark_pending(
+        self, signal_id: UUID, error: Exception
+    ) -> SignalInvestigationOutcome:
+        """记录暂态错误并释放租约，信号继续保持 INVESTIGATING。"""
+        async with self._session_factory() as session, session.begin():
+            attempt = await InvestigationAttemptRepository(session).lock_for_update(
+                signal_id
+            )
+            attempt.last_error_type = type(error).__name__
+            attempt.lease_owner = None
+            attempt.lease_expires_at = None
+            signal = await SignalRepository(session).lock_for_update(signal_id)
+            return _pending_outcome(signal, attempt)
+
+    def _renew_lease(self, attempt: InvestigationAttemptRecord) -> None:
+        """在每次 phase 提交时延长当前 worker 租约。"""
+        attempt.lease_owner = self._worker_id
+        attempt.lease_expires_at = datetime.now(UTC) + timedelta(
+            seconds=self._lease_seconds
         )
+
+
+def _build_evidence_plan(
+    observations: Sequence[MarketObservationRecord],
+    features: FeatureResult,
+    rule_result: ShortCrowdingResult,
+    rule_config: ShortCrowdingConfig,
+    contexts: Sequence[ContextEvidence],
+    as_of: datetime,
+    observation_input_hash: str,
+) -> tuple[dict[str, JsonValue], InvestigationRequest]:
+    """在首个短事务内固化所有实体、稳定 ID 和模型白名单请求。"""
+    entries: list[dict[str, JsonValue]] = []
+    items: list[EvidencePackageItem] = []
+    observation_refs: list[EvidenceRef] = []
+    for row in observations:
+        metadata = _observation_payload(row)
+        observation = EvidenceObservation(
+            external_id=f"postgresql:market-observation:{row.id}",
+            observed_at=row.observed_at,
+            source="postgresql:market_observations",
+            content_hash=_content_hash(metadata),
+            metadata=metadata,
+        )
+        ref = make_evidence_ref(
+            EvidenceKind.OBSERVATION,
+            observation.external_id,
+            observation.observed_at,
+            observation.content_hash,
+        )
+        observation_refs.append(ref)
+        entries.append(
+            _planned_entry(
+                "Observation",
+                {
+                    "external_id": observation.external_id,
+                    "occurred_at": observation.observed_at.isoformat(),
+                    "source": observation.source,
+                    "content_hash": observation.content_hash,
+                    "metadata": metadata,
+                },
+                ref,
+                _observation_fact(row),
+                "CONFIRMED",
+                (),
+            )
+        )
+        items.append(_package_item_from_plan(entries[-1]))
+
+    feature_snapshot = _feature_snapshot(features)
+    feature = EvidenceFeature(
+        external_id=(
+            f"feature-set:{features.instrument}:{features.formula_version}:"
+            f"{features.window_start.isoformat()}"
+        ),
+        calculated_at=as_of,
+        feature_type="FEATURE_SET",
+        content_hash=_content_hash(
+            {"input_hash": observation_input_hash, "snapshot": feature_snapshot}
+        ),
+        metadata=feature_snapshot,
+    )
+    feature_ref = make_evidence_ref(
+        EvidenceKind.DERIVED_FEATURE,
+        feature.external_id,
+        feature.calculated_at,
+        feature.content_hash,
+    )
+    entries.append(
+        _planned_entry(
+            "DerivedFeature",
+            {
+                "external_id": feature.external_id,
+                "occurred_at": feature.calculated_at.isoformat(),
+                "feature_type": feature.feature_type,
+                "content_hash": feature.content_hash,
+                "metadata": feature_snapshot,
+            },
+            feature_ref,
+            _feature_fact(features),
+            "CONFIRMED",
+            observation_refs,
+        )
+    )
+    items.append(_package_item_from_plan(entries[-1]))
+
+    condition_refs: list[EvidenceRef] = []
+    for index, condition in enumerate(rule_result.conditions):
+        condition_snapshot = _condition_snapshot(condition)
+        evidence_condition = EvidenceRuleCondition(
+            external_id=(
+                f"rule-condition:{rule_result.idempotency_key}:{index}:{condition.name}"
+            ),
+            evaluated_at=as_of,
+            name=condition.name,
+            passed=condition.passed,
+            content_hash=_content_hash(condition_snapshot),
+            metadata=condition_snapshot,
+        )
+        condition_ref = make_evidence_ref(
+            EvidenceKind.RULE_CONDITION,
+            evidence_condition.external_id,
+            evidence_condition.evaluated_at,
+            evidence_condition.content_hash,
+        )
+        condition_refs.append(condition_ref)
+        entries.append(
+            _planned_entry(
+                "RuleCondition",
+                {
+                    "external_id": evidence_condition.external_id,
+                    "occurred_at": evidence_condition.evaluated_at.isoformat(),
+                    "name": evidence_condition.name,
+                    "passed": evidence_condition.passed,
+                    "content_hash": evidence_condition.content_hash,
+                    "metadata": condition_snapshot,
+                },
+                condition_ref,
+                _condition_fact(condition),
+                "SUPPORTING" if condition.passed else "COUNTER",
+                (feature_ref,),
+            )
+        )
+        items.append(_package_item_from_plan(entries[-1]))
+
+    rule_snapshot = _rule_snapshot(rule_result, rule_config)
+    candidate = EvidenceSignalCandidate(
+        external_id=f"signal-candidate:{rule_result.idempotency_key}",
+        created_at=as_of,
+        rule_version=rule_result.rule_version,
+        content_hash=_content_hash(rule_snapshot),
+        metadata=rule_snapshot,
+    )
+    candidate_ref = make_evidence_ref(
+        EvidenceKind.SIGNAL_CANDIDATE,
+        candidate.external_id,
+        candidate.created_at,
+        candidate.content_hash,
+    )
+    entries.append(
+        _planned_entry(
+            "SignalCandidate",
+            {
+                "external_id": candidate.external_id,
+                "occurred_at": candidate.created_at.isoformat(),
+                "rule_version": candidate.rule_version,
+                "content_hash": candidate.content_hash,
+                "metadata": rule_snapshot,
+            },
+            candidate_ref,
+            _candidate_fact(rule_result),
+            "SUPPORTING",
+            (feature_ref, *condition_refs),
+        )
+    )
+    items.append(_package_item_from_plan(entries[-1]))
+
+    for context in contexts:
+        context_payload: dict[str, JsonValue] = {
+            "source": context.source,
+            "fact": context.fact,
+            "role": context.role,
+            "metadata": context.metadata,
+        }
+        observation = EvidenceObservation(
+            external_id=f"context:{context.source}:{context.external_id}",
+            observed_at=context.occurred_at,
+            source=context.source,
+            content_hash=_content_hash(context_payload),
+            metadata=context_payload,
+        )
+        ref = make_evidence_ref(
+            EvidenceKind.OBSERVATION,
+            observation.external_id,
+            observation.observed_at,
+            observation.content_hash,
+        )
+        entries.append(
+            _planned_entry(
+                "Observation",
+                {
+                    "external_id": observation.external_id,
+                    "occurred_at": observation.observed_at.isoformat(),
+                    "source": observation.source,
+                    "content_hash": observation.content_hash,
+                    "metadata": context_payload,
+                },
+                ref,
+                context.fact,
+                context.role,
+                (),
+            )
+        )
+        items.append(_package_item_from_plan(entries[-1]))
+
+    request = InvestigationRequest(
+        candidate_key=rule_result.idempotency_key,
+        as_of=as_of,
+        evidence_package=tuple(items),
+    )
+    return cast(
+        dict[str, JsonValue], {"version": 1, "entries": entries}
+    ), request
+
+
+def _planned_entry(
+    kind: str,
+    domain: Mapping[str, JsonValue],
+    ref: EvidenceRef,
+    fact: str,
+    role: str,
+    source_refs: Sequence[EvidenceRef],
+) -> dict[str, JsonValue]:
+    """生成同时驱动 Semantica 重放与白名单构建的不可变条目。"""
+    return {
+        "kind": kind,
+        "domain": dict(domain),
+        "ref": _ref_payload(ref),
+        "fact": fact,
+        "role": role,
+        "source_refs": [_ref_payload(item) for item in source_refs],
+    }
+
+
+def _package_item_from_plan(entry: Mapping[str, JsonValue]) -> EvidencePackageItem:
+    """从已固化计划生成模型条目，避免模型请求与 outbox ID 漂移。"""
+    ref = _ref_from_payload(cast(Mapping[str, object], entry["ref"]))
+    return EvidencePackageItem.model_validate(
+        {
+            "evidence_ref": ref.entity_id,
+            "evidence_kind": entry["kind"],
+            "occurred_at": ref.occurred_at,
+            "content_hash": ref.content_hash,
+            "fact": entry["fact"],
+            "role": entry["role"],
+        }
+    )
+
+
+def _plan_entries(plan: Mapping[str, object]) -> tuple[dict[str, object], ...]:
+    """收紧数据库 JSONB 计划形状，不接受部分或非对象条目。"""
+    raw_entries = plan.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise RuntimeError("evidence_plan 缺少 entries")
+    if any(not isinstance(item, dict) for item in raw_entries):
+        raise RuntimeError("evidence_plan entry 必须是对象")
+    return tuple(cast(dict[str, object], item) for item in raw_entries)
+
+
+def _refs_from_plan(plan: Mapping[str, object]) -> tuple[EvidenceRef, ...]:
+    """按固化顺序恢复全部稳定引用。"""
+    return tuple(
+        _ref_from_payload(cast(Mapping[str, object], entry["ref"]))
+        for entry in _plan_entries(plan)
+    )
+
+
+def _candidate_ref_from_plan(plan: Mapping[str, object]) -> EvidenceRef:
+    """恢复唯一 SignalCandidate 父实体。"""
+    candidates = [
+        _ref_from_payload(cast(Mapping[str, object], entry["ref"]))
+        for entry in _plan_entries(plan)
+        if entry.get("kind") == "SignalCandidate"
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError("evidence_plan 必须恰有一个 SignalCandidate")
+    return candidates[0]
+
+
+def _record_evidence_plan(
+    evidence: EvidencePort,
+    plan: Mapping[str, object],
+) -> tuple[EvidenceRef, ...]:
+    """按依赖顺序幂等重放实体；返回值必须与首事务预计算 ID 完全一致。"""
+    recorded: list[EvidenceRef] = []
+    for entry in _plan_entries(plan):
+        domain = cast(Mapping[str, object], entry["domain"])
+        planned_ref = _ref_from_payload(cast(Mapping[str, object], entry["ref"]))
+        source_refs = tuple(
+            _ref_from_payload(cast(Mapping[str, object], item))
+            for item in cast(list[object], entry.get("source_refs", []))
+        )
+        kind = str(entry["kind"])
+        if kind == "Observation":
+            actual_ref = evidence.record_observation(
+                EvidenceObservation(
+                    external_id=str(domain["external_id"]),
+                    observed_at=datetime.fromisoformat(str(domain["occurred_at"])),
+                    source=str(domain["source"]),
+                    content_hash=str(domain["content_hash"]),
+                    metadata=cast(Mapping[str, JsonValue], domain["metadata"]),
+                )
+            )
+        elif kind == "DerivedFeature":
+            actual_ref = evidence.record_derivation(
+                EvidenceFeature(
+                    external_id=str(domain["external_id"]),
+                    calculated_at=datetime.fromisoformat(str(domain["occurred_at"])),
+                    feature_type=str(domain["feature_type"]),
+                    content_hash=str(domain["content_hash"]),
+                    metadata=cast(Mapping[str, JsonValue], domain["metadata"]),
+                ),
+                source_refs,
+            )
+        elif kind == "RuleCondition":
+            actual_ref = evidence.record_rule_condition(
+                EvidenceRuleCondition(
+                    external_id=str(domain["external_id"]),
+                    evaluated_at=datetime.fromisoformat(str(domain["occurred_at"])),
+                    name=str(domain["name"]),
+                    passed=bool(domain["passed"]),
+                    content_hash=str(domain["content_hash"]),
+                    metadata=cast(Mapping[str, JsonValue], domain["metadata"]),
+                ),
+                source_refs[0],
+            )
+        elif kind == "SignalCandidate":
+            actual_ref = evidence.record_candidate(
+                EvidenceSignalCandidate(
+                    external_id=str(domain["external_id"]),
+                    created_at=datetime.fromisoformat(str(domain["occurred_at"])),
+                    rule_version=str(domain["rule_version"]),
+                    content_hash=str(domain["content_hash"]),
+                    metadata=cast(Mapping[str, JsonValue], domain["metadata"]),
+                ),
+                source_refs[0],
+                source_refs[1:],
+            )
+        else:  # pragma: no cover - JSONB 受首事务构造约束
+            raise RuntimeError(f"未知 evidence_plan kind：{kind}")
+        if actual_ref != planned_ref:
+            raise RuntimeError(f"EvidencePort 返回了非计划稳定引用：{planned_ref.entity_id}")
+        recorded.append(actual_ref)
+    return tuple(recorded)
+
+
+def _decision_payload(
+    decision: EvidenceDecision,
+    parent_ref: EvidenceRef,
+    used_refs: Sequence[EvidenceRef],
+) -> dict[str, JsonValue]:
+    """形成 PG outbox 的稳定决策内容与显式父/使用引用。"""
+    return {
+        "decision": {
+            "external_id": decision.external_id,
+            "decided_at": decision.decided_at.isoformat(),
+            "outcome": decision.outcome,
+            "reasoning": decision.reasoning,
+            "content_hash": decision.content_hash,
+            "confidence": decision.confidence,
+            "metadata": dict(decision.metadata),
+        },
+        "parent_ref": _ref_payload(parent_ref),
+        "used_refs": [_ref_payload(item) for item in used_refs],
+    }
+
+
+def _decision_from_payload(
+    payload: Mapping[str, object],
+) -> tuple[EvidenceDecision, EvidenceRef, tuple[EvidenceRef, ...]]:
+    """从已提交 outbox 恢复决定，重试不得重新生成内容或 ID。"""
+    raw_decision = cast(Mapping[str, object], payload["decision"])
+    decision = EvidenceDecision(
+        external_id=str(raw_decision["external_id"]),
+        decided_at=datetime.fromisoformat(str(raw_decision["decided_at"])),
+        outcome=str(raw_decision["outcome"]),
+        reasoning=str(raw_decision["reasoning"]),
+        content_hash=str(raw_decision["content_hash"]),
+        confidence=float(cast(float | int | str, raw_decision["confidence"])),
+        metadata=cast(Mapping[str, JsonValue], raw_decision["metadata"]),
+    )
+    parent_ref = _ref_from_payload(
+        cast(Mapping[str, object], payload["parent_ref"])
+    )
+    used_refs = tuple(
+        _ref_from_payload(cast(Mapping[str, object], item))
+        for item in cast(list[object], payload["used_refs"])
+    )
+    return decision, parent_ref, used_refs
+
+
+def _pending_outcome(
+    signal: SignalRecord,
+    attempt: InvestigationAttemptRecord,
+) -> SignalInvestigationOutcome:
+    """返回可重试状态，不把基础设施暂态失败伪装成业务 INCONCLUSIVE。"""
+    result = (
+        InvestigationResult.model_validate(attempt.validated_result)
+        if attempt.validated_result is not None
+        else None
+    )
+    decision_ref = (
+        _ref_from_payload(attempt.decision_ref)
+        if attempt.decision_ref is not None
+        else None
+    )
+    return SignalInvestigationOutcome(
+        signal_id=signal.id,
+        status=SignalStatus.INVESTIGATING,
+        result=result,
+        decision_ref=decision_ref,
+        pending=True,
+    )
 
 
 def _validate_inputs(
@@ -376,56 +920,6 @@ def _rebuild_features(
     return rebuilt
 
 
-def _investigation_request(
-    candidate_key: str,
-    as_of: datetime,
-    observations: Sequence[MarketObservationRecord],
-    observation_refs: Sequence[EvidenceRef],
-    feature_ref: EvidenceRef,
-    candidate_ref: EvidenceRef,
-    features: FeatureResult,
-    rule_result: ShortCrowdingResult,
-) -> InvestigationRequest:
-    """只从已写入 EvidencePort 的实体构造模型可见白名单包。"""
-    items = [
-        EvidencePackageItem(
-            evidence_ref=ref.entity_id,
-            evidence_kind="Observation",
-            occurred_at=ref.occurred_at,
-            content_hash=ref.content_hash,
-            fact=_observation_fact(row),
-            role="CONFIRMED",
-            metadata={"collection_slot_at": row.collection_slot_at.isoformat()},
-        )
-        for row, ref in zip(observations, observation_refs, strict=True)
-    ]
-    items.append(
-        EvidencePackageItem(
-            evidence_ref=feature_ref.entity_id,
-            evidence_kind="DerivedFeature",
-            occurred_at=feature_ref.occurred_at,
-            content_hash=feature_ref.content_hash,
-            fact=_feature_fact(features),
-            role="CONFIRMED",
-        )
-    )
-    items.append(
-        EvidencePackageItem(
-            evidence_ref=candidate_ref.entity_id,
-            evidence_kind="SignalCandidate",
-            occurred_at=candidate_ref.occurred_at,
-            content_hash=candidate_ref.content_hash,
-            fact=_candidate_fact(rule_result),
-            role="SUPPORTING",
-        )
-    )
-    return InvestigationRequest(
-        candidate_key=candidate_key,
-        as_of=as_of,
-        evidence_package=tuple(items),
-    )
-
-
 def _used_refs(
     result: InvestigationResult,
     request: InvestigationRequest,
@@ -447,7 +941,14 @@ def _used_refs(
         for item in request.evidence_package
         if item.evidence_ref in cited_ids
     )
-    return ordered or (refs[-1],)
+    if ordered:
+        return ordered
+    candidate_refs = tuple(
+        ref for ref in refs if ref.kind is EvidenceKind.SIGNAL_CANDIDATE
+    )
+    if len(candidate_refs) != 1:
+        raise RuntimeError("无引用结果的保底依据缺少唯一 SignalCandidate")
+    return candidate_refs
 
 
 def _evidence_decision(
@@ -541,20 +1042,6 @@ def _require_same_candidate_snapshot(
         )
 
 
-def _failure_result(reason: str) -> InvestigationResult:
-    """生成不伪造引用、不会触发通知的确定性基础设施失败结果。"""
-    return InvestigationResult(
-        confirmed_facts=[],
-        supporting_evidence=[],
-        counter_evidence=[],
-        unknowns=["调查依据尚未完成可靠持久化或验证。"],
-        explanation=f"{reason}：保留候选，当前不能发送依据完整的信号。",
-        confidence=0.0,
-        next_conditions=["修复依据链后在相同候选键下重试。"],
-        decision="INCONCLUSIVE",
-    )
-
-
 def _base_signal_snapshot(
     features: FeatureResult,
     rule_result: ShortCrowdingResult,
@@ -633,6 +1120,15 @@ def _feature_fact(features: FeatureResult) -> str:
         f"OI 变化 {features.oi_change_pct}%，价格变化 {features.price_change_pct}%，"
         f"末尾连续负资金费率样本 {features.trailing_negative_funding_count}/"
         f"{features.funding_sample_count}。"
+    )
+
+
+def _condition_fact(condition: RuleCondition) -> str:
+    """生成只陈述本次实际值、阈值和布尔结果的规则条件事实。"""
+    state = "通过" if condition.passed else "未通过"
+    return (
+        f"规则条件 {condition.name} 本次{state}：实际值 {condition.actual}，"
+        f"阈值 {condition.threshold}。"
     )
 
 

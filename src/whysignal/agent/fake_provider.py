@@ -12,27 +12,31 @@ from whysignal.agent.models import (
 
 
 class FakeInvestigationProvider:
-    """只按证据角色分组，不生成包外事实的确定性 Provider。"""
+    """只按支持与反向证据数量裁决、不生成包外事实的确定性 Provider。"""
 
     async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
         """对规范事实稳定排序，并用是否存在支持/反向证据决定结果。"""
         confirmed = _claims_for_role(request.evidence_package, "CONFIRMED")
         supporting = _claims_for_role(request.evidence_package, "SUPPORTING")
         counter = _claims_for_role(request.evidence_package, "COUNTER")
-        if counter:
+        if len(counter) > len(supporting):
             decision: InvestigationDecision = "SUPPRESS"
-            explanation = "当前反向证据不足以支持发送信号，保留依据并继续观察。"
-        elif supporting:
+            explanation = "反向证据数量超过支持证据，抑制本次候选。"
+        elif supporting and len(supporting) > len(counter):
             decision = "NOTIFY"
             explanation = "当前确定性条件已满足，发送仅供观察的市场状态信号。"
         else:
             decision = "INCONCLUSIVE"
-            explanation = "当前依据只能确认市场事实，尚不足以形成可发送信号。"
+            explanation = "支持与反向证据数量相同，当前结论存在冲突。"
         return InvestigationResult(
             confirmed_facts=confirmed,
             supporting_evidence=supporting,
             counter_evidence=counter,
-            unknowns=([] if counter else ["白名单证据包未提供额外反向上下文。"]),
+            unknowns=(
+                ["支持与反向证据冲突仍待确认。"]
+                if supporting and counter
+                else ["白名单证据包未提供额外反向上下文。"]
+            ),
             explanation=explanation,
             confidence=0.75 if decision == "NOTIFY" else 0.5,
             next_conditions=["继续观察下一采集槽的价格、持仓量和资金费率。"],

@@ -10,6 +10,8 @@ from whysignal.evidence.models import (
     EvidenceLineage,
     EvidenceObservation,
     EvidenceRef,
+    EvidenceRuleCondition,
+    EvidenceSignalCandidate,
     ExportFormat,
     IntegrityResult,
 )
@@ -30,12 +32,30 @@ class EvidencePort(Protocol):
         """持久化派生指标及其来源。"""
         ...
 
+    def record_rule_condition(
+        self,
+        condition: EvidenceRuleCondition,
+        feature_ref: EvidenceRef,
+    ) -> EvidenceRef:
+        """持久化一条显式规则条件及其 Feature 来源。"""
+        ...
+
+    def record_candidate(
+        self,
+        candidate: EvidenceSignalCandidate,
+        feature_ref: EvidenceRef,
+        condition_refs: Sequence[EvidenceRef],
+    ) -> EvidenceRef:
+        """持久化由 Feature 与全部条件共同派生的候选。"""
+        ...
+
     def record_decision(
         self,
         decision: EvidenceDecision,
+        parent_ref: EvidenceRef,
         used_refs: Sequence[EvidenceRef],
     ) -> EvidenceRef:
-        """持久化 Agent 决策及其实际引用。"""
+        """持久化 Agent 决策，明确区分父 Candidate 与实际引用。"""
         ...
 
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:

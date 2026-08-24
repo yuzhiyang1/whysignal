@@ -20,6 +20,7 @@ from whysignal.persistence.models import (
     UserFeedbackRecord,
 )
 from whysignal.persistence.repositories import (
+    MarketObservationIdempotencyConflict,
     MarketObservationRepository,
     NotificationIdempotencyConflict,
     NotificationRepository,
@@ -164,7 +165,7 @@ async def test_market_observation_repository_deduplicates_source_window(
             instrument="BTC-USDT-SWAP",
             observed_at=observed_at,
             kind="OPEN_INTEREST",
-            numeric_value=Decimal("101.000000000000000001"),
+            numeric_value=Decimal("100.000000000000000001"),
             unit="BTC",
         )
         await second_session.commit()
@@ -176,6 +177,44 @@ async def test_market_observation_repository_deduplicates_source_window(
     assert duplicate.numeric_value == Decimal("100.000000000000000001")
     assert isinstance(duplicate.numeric_value, Decimal)
     assert row_count == 1
+
+
+@pytest.mark.parametrize(
+    "changed_fields",
+    [
+        {"numeric_value": Decimal("101")},
+        {"observed_at": datetime(2026, 8, 24, 2, 0, 1, tzinfo=UTC)},
+        {"unit": "USD"},
+        {"snapshot": {"raw": "changed"}},
+    ],
+)
+@pytest.mark.asyncio
+async def test_market_observation_repository_rejects_same_slot_with_changed_content(
+    session_factory: async_sessionmaker[AsyncSession],
+    changed_fields: dict[str, object],
+) -> None:
+    """同一槽位键只能重放完全相同的不可变 observation 内容。"""
+    slot_at = datetime(2026, 8, 24, 2, 5, tzinfo=UTC)
+    base: dict[str, object] = {
+        "source": "OKX",
+        "instrument": "BTC-USDT-SWAP",
+        "observed_at": slot_at,
+        "collection_slot_at": slot_at,
+        "kind": "OPEN_INTEREST",
+        "numeric_value": Decimal("100"),
+        "unit": "BTC",
+        "snapshot": {"raw": "original"},
+    }
+    async with session_factory() as session:
+        repository = MarketObservationRepository(session)
+        await repository.get_or_create(**base)  # type: ignore[arg-type]
+        await session.commit()
+
+    async with session_factory() as session:
+        repository = MarketObservationRepository(session)
+        retry = {**base, **changed_fields}
+        with pytest.raises(MarketObservationIdempotencyConflict):
+            await repository.get_or_create(**retry)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -216,7 +255,6 @@ async def test_market_observation_repository_keeps_distinct_gap_categories_and_e
             snapshot={
                 "category": "OKX_EMPTY_DATA",
                 "endpoint": "/api/v5/market/ticker",
-                "reason": "同一失败重试不应制造第二条 gap",
             },
         )
         await session.commit()
@@ -314,21 +352,25 @@ async def test_repository_normalizes_missing_gap_endpoint_without_merging_catego
             instrument="BTC-USDT-SWAP",
             observed_at=observed_at,
             kind="COLLECTION_GAP",
-            snapshot={"category": "STALE_DATA", "age_seconds": 62.0},
+            snapshot={"category": "STALE_DATA", "age_seconds": 61.0},
         )
         none_endpoint_retry = await repository.get_or_create(
             source="OKX",
             instrument="BTC-USDT-SWAP",
             observed_at=observed_at,
             kind="COLLECTION_GAP",
-            snapshot={"category": "STALE_DATA", "endpoint": None},
+            snapshot={"category": "STALE_DATA", "age_seconds": 61.0, "endpoint": None},
         )
         blank_endpoint_retry = await repository.get_or_create(
             source="OKX",
             instrument="BTC-USDT-SWAP",
             observed_at=observed_at,
             kind="COLLECTION_GAP",
-            snapshot={"category": "STALE_DATA", "endpoint": " \t"},
+            snapshot={
+                "category": "STALE_DATA",
+                "age_seconds": 61.0,
+                "endpoint": " \t",
+            },
         )
         different_category = await repository.get_or_create(
             source="OKX",

@@ -18,7 +18,7 @@ type PackageEvidenceKind = Literal[
 ]
 
 _EVIDENCE_REF_PATTERN = re.compile(
-    r"^whysignal:(?:observation|derivedfeature|agentdecision):[0-9a-f]{64}$"
+    r"^whysignal:(?:observation|derivedfeature|rulecondition|signalcandidate|agentdecision):[0-9a-f]{64}$"
 )
 
 
@@ -90,12 +90,36 @@ class EvidencePackageItem(BaseModel):
     def _match_ref_kind(self) -> "EvidencePackageItem":
         """防止模型包把派生实体伪装成 Observation 或反向伪装。"""
         ref_kind = self.evidence_ref.split(":", maxsplit=2)[1]
-        expected_ref_kind = (
-            "observation" if self.evidence_kind == "Observation" else "derivedfeature"
-        )
+        expected_ref_kind = {
+            "Observation": "observation",
+            "DerivedFeature": "derivedfeature",
+            "RuleCondition": "rulecondition",
+            "SignalCandidate": "signalcandidate",
+        }[self.evidence_kind]
         if ref_kind != expected_ref_kind:
             raise ValueError("evidence_kind 与 evidence_ref 实体类型不一致")
         return self
+
+
+class ContextEvidence(BaseModel):
+    """外部上下文端口返回的带角色事实；进入模型前转换为稳定证据实体。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    external_id: str = Field(min_length=1)
+    occurred_at: datetime
+    source: str = Field(min_length=1)
+    fact: str = Field(min_length=1)
+    role: Literal["SUPPORTING", "COUNTER", "CONTEXT"]
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("occurred_at")
+    @classmethod
+    def _require_context_utc(cls, value: datetime) -> datetime:
+        """上下文证据时间必须明确使用 UTC。"""
+        if value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
+            raise ValueError("occurred_at 必须使用 UTC")
+        return value
 
 
 class InvestigationRequest(BaseModel):

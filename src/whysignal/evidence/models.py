@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from hashlib import sha256
 from typing import Literal
 
 type JsonScalar = str | int | float | bool | None
@@ -13,10 +14,12 @@ type Instrument = Literal["BTC-USDT-SWAP"]
 
 
 class EvidenceKind(StrEnum):
-    """WhySignal 当前写入 Semantica 的三类决策价值对象。"""
+    """WhySignal 写入 Semantica 的稳定决策价值对象类型。"""
 
     OBSERVATION = "Observation"
     DERIVED_FEATURE = "DerivedFeature"
+    RULE_CONDITION = "RuleCondition"
+    SIGNAL_CANDIDATE = "SignalCandidate"
     AGENT_DECISION = "AgentDecision"
 
 
@@ -73,6 +76,51 @@ class EvidenceFeature:
             self.content_hash,
             self.instrument,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRuleCondition:
+    """规则针对一个 Feature 求值得到的显式条件实体。"""
+
+    external_id: str
+    evaluated_at: datetime
+    name: str
+    passed: bool
+    content_hash: str
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        _validate_evidence_fields(
+            self.external_id,
+            self.evaluated_at,
+            self.content_hash,
+            self.instrument,
+        )
+        if not self.name.strip():
+            raise ValueError("RuleCondition name 不能为空")
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceSignalCandidate:
+    """由 Feature 与全部规则条件共同派生的稳定候选实体。"""
+
+    external_id: str
+    created_at: datetime
+    rule_version: str
+    content_hash: str
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        _validate_evidence_fields(
+            self.external_id,
+            self.created_at,
+            self.content_hash,
+            self.instrument,
+        )
+        if not self.rule_version.strip():
+            raise ValueError("SignalCandidate rule_version 不能为空")
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +200,22 @@ class IntegrityResult:
     valid: bool
     checked_entries: int
     failures: tuple[str, ...] = ()
+
+
+def make_evidence_ref(
+    kind: EvidenceKind,
+    external_id: str,
+    occurred_at: datetime,
+    content_hash: str,
+) -> EvidenceRef:
+    """只依赖领域字段生成跨进程稳定引用，供 outbox 预先固化 ID。"""
+    digest = sha256(external_id.encode("utf-8")).hexdigest()
+    return EvidenceRef(
+        entity_id=f"whysignal:{kind.value.lower()}:{digest}",
+        kind=kind,
+        occurred_at=occurred_at,
+        content_hash=content_hash,
+    )
 
 
 def _validate_evidence_fields(

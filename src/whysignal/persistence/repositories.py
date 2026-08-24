@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -18,12 +19,18 @@ from whysignal.persistence.market_observation_keys import (
 from whysignal.persistence.models import (
     DerivedFeatureRecord,
     EvidenceRefRecord,
+    InvestigationAttemptRecord,
     MarketObservationRecord,
     NotificationAttemptRecord,
     SignalRecord,
     UserFeedbackRecord,
 )
-from whysignal.signals.models import SignalCandidate, SignalStatus, SuccessfulNotification
+from whysignal.signals.models import (
+    InvestigationPhase,
+    SignalCandidate,
+    SignalStatus,
+    SuccessfulNotification,
+)
 from whysignal.signals.state_machine import transition_signal
 
 
@@ -37,6 +44,14 @@ class DerivedFeatureIdempotencyConflict(RuntimeError):
 
 class EvidenceRefIdempotencyConflict(RuntimeError):
     """同一信号实体引用已绑定到不同证据语义。"""
+
+
+class InvestigationAttemptIdempotencyConflict(RuntimeError):
+    """同一信号的调查 attempt 已绑定到不同请求或证据快照。"""
+
+
+class MarketObservationIdempotencyConflict(RuntimeError):
+    """同一采集槽幂等键已绑定到不同的不可变行情内容。"""
 
 
 class MarketObservationRepository:
@@ -140,6 +155,30 @@ class MarketObservationRepository:
         )
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("行情幂等冲突后未找到原记录")
+        expected_content = (
+            source,
+            instrument,
+            observed_at,
+            effective_collection_slot,
+            kind,
+            numeric_value,
+            unit,
+            requested_snapshot,
+        )
+        existing_content = (
+            existing.source,
+            existing.instrument,
+            existing.observed_at,
+            existing.collection_slot_at,
+            existing.kind,
+            existing.numeric_value,
+            existing.unit,
+            existing.snapshot,
+        )
+        if existing_content != expected_content:
+            raise MarketObservationIdempotencyConflict(
+                "行情采集槽已存在，但 observed_at/value/unit/snapshot 等内容不一致"
+            )
         return existing
 
 
@@ -189,6 +228,17 @@ class SignalRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def find_by_idempotency_key(self, idempotency_key: str) -> SignalRecord | None:
+        """按稳定候选键读取既有信号，供恢复路径避免重新访问外部上下文。"""
+        return cast(
+            SignalRecord | None,
+            await self._session.scalar(
+                select(SignalRecord).where(
+                    SignalRecord.idempotency_key == idempotency_key
+                )
+            ),
+        )
 
     async def get_or_create(
         self,
@@ -260,6 +310,99 @@ class SignalRepository:
         await self._session.flush()
         return signal
 
+
+class InvestigationAttemptRepository:
+    """以行锁、租约和单向 phase 管理可恢复调查 Saga。"""
+
+    _PHASE_ORDER = {
+        InvestigationPhase.PREPARED: 0,
+        InvestigationPhase.EVIDENCE_READY: 1,
+        InvestigationPhase.MODEL_COMPLETED: 2,
+        InvestigationPhase.DECISION_RECORDED: 3,
+        InvestigationPhase.FINALIZED: 4,
+    }
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(
+        self,
+        *,
+        signal_id: UUID,
+        attempt_key: str,
+        request_snapshot: Mapping[str, JsonValue],
+        evidence_plan: Mapping[str, JsonValue],
+        lease_owner: str,
+        lease_expires_at: datetime,
+    ) -> InvestigationAttemptRecord:
+        """原子创建不可变快照；冲突时逐字段确认重试语义一致。"""
+        statement = (
+            insert(InvestigationAttemptRecord)
+            .values(
+                signal_id=signal_id,
+                attempt_key=attempt_key,
+                phase=InvestigationPhase.PREPARED,
+                request_snapshot=dict(request_snapshot),
+                evidence_plan=dict(evidence_plan),
+                lease_owner=lease_owner,
+                lease_expires_at=lease_expires_at,
+            )
+            .on_conflict_do_nothing()
+            .returning(InvestigationAttemptRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+        existing = await self._session.scalar(
+            select(InvestigationAttemptRecord)
+            .where(InvestigationAttemptRecord.signal_id == signal_id)
+            .with_for_update()
+        )
+        if existing is None:  # pragma: no cover - 数据库约束被外部破坏
+            raise RuntimeError("调查 attempt 幂等冲突后未找到原记录")
+        if (
+            existing.attempt_key != attempt_key
+            or existing.request_snapshot != dict(request_snapshot)
+            or existing.evidence_plan != dict(evidence_plan)
+        ):
+            raise InvestigationAttemptIdempotencyConflict(
+                "既有调查 attempt 与本次不可变请求/证据快照不一致"
+            )
+        return existing
+
+    async def lock_for_update(self, signal_id: UUID) -> InvestigationAttemptRecord:
+        """锁定信号唯一 attempt，供租约或 phase 原子更新。"""
+        attempt = await self.find_for_update(signal_id)
+        if attempt is None:
+            raise KeyError(f"信号缺少 investigation attempt：{signal_id}")
+        return attempt
+
+    async def find_for_update(
+        self, signal_id: UUID
+    ) -> InvestigationAttemptRecord | None:
+        """锁定并返回可选 attempt，供首次准备与恢复共用。"""
+        return cast(
+            InvestigationAttemptRecord | None,
+            await self._session.scalar(
+                select(InvestigationAttemptRecord)
+                .where(InvestigationAttemptRecord.signal_id == signal_id)
+                .with_for_update()
+            ),
+        )
+
+    async def advance(
+        self,
+        attempt: InvestigationAttemptRecord,
+        target: InvestigationPhase,
+    ) -> None:
+        """只允许 phase 单向推进一步或幂等停留，防止跳过外部副作用。"""
+        current = InvestigationPhase(attempt.phase)
+        if target is current:
+            return
+        if self._PHASE_ORDER[target] != self._PHASE_ORDER[current] + 1:
+            raise ValueError(f"调查 phase 不允许从 {current} 跳到 {target}")
+        attempt.phase = target
+        await self._session.flush()
 
 class DerivedFeatureRepository:
     """按公式版本和窗口幂等保存特征集及规则候选快照。"""

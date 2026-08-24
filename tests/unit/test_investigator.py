@@ -68,7 +68,10 @@ def test_result_rejects_fabricated_future_outcome_as_current_fact() -> None:
         validate_investigation_result(result, request)
 
 
-@pytest.mark.parametrize("forbidden", ["买入", "卖出", "稳赚"])
+@pytest.mark.parametrize(
+    "forbidden",
+    ["买入", "卖出", "稳赚", "买 入", "profit is guaranteed", "买\u200b入"],
+)
 def test_result_rejects_trading_advice_expressions(forbidden: str) -> None:
     """任何输出区块出现交易建议或收益承诺都必须失败关闭。"""
     request = _request("截至 as_of，资金费率为负。")
@@ -76,6 +79,42 @@ def test_result_rejects_trading_advice_expressions(forbidden: str) -> None:
 
     with pytest.raises(InvestigationValidationError, match="禁用表达"):
         validate_investigation_result(result, request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field_name", "unsafe_text"),
+    [
+        ("unknowns", "已经确认上涨。"),
+        ("next_conditions", "已经确认未来会上涨。"),
+    ],
+)
+async def test_investigator_rejects_asserted_facts_hidden_in_free_text_fields(
+    field_name: str,
+    unsafe_text: str,
+) -> None:
+    """未知项和后续条件不能藏入未经引用的既成或未来事实。"""
+    result = _result(**{field_name: [unsafe_text]})
+
+    validated = await Investigator(StaticProvider(result)).investigate(
+        _request("截至 as_of，资金费率为负。")
+    )
+
+    assert validated.decision == "INCONCLUSIVE"
+    assert "INVALID_MODEL_OUTPUT" in validated.explanation
+
+
+@pytest.mark.asyncio
+async def test_investigator_renders_explanation_from_validated_claims() -> None:
+    """展示解释由应用确定性渲染，不保留模型追加的无引用事实。"""
+    result = _result(explanation="BTC 已经确认上涨，且会继续上涨。")
+
+    validated = await Investigator(StaticProvider(result)).investigate(
+        _request("截至 as_of，资金费率为负。")
+    )
+
+    assert "已经确认上涨" not in validated.explanation
+    assert validated.explanation == "本次结论基于 0 条已确认事实、0 条支持证据和 0 条反向证据。"
 
 
 def test_notify_requires_confirmed_and_supporting_cited_claims() -> None:
@@ -136,6 +175,38 @@ async def test_investigator_turns_model_timeout_into_inconclusive() -> None:
     assert result.decision == "INCONCLUSIVE"
     assert result.counter_evidence == []
     assert "MODEL_TIMEOUT" in result.explanation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_case",
+    ["confidence", "decision", "nested_claim"],
+)
+async def test_investigator_deeply_revalidates_provider_model_instances(
+    invalid_case: str,
+) -> None:
+    """Provider 即使返回 Pydantic 实例，也不能绕过字段和嵌套约束。"""
+    if invalid_case == "confidence":
+        invalid_result = _result().model_copy(update={"confidence": 2.0})
+    elif invalid_case == "decision":
+        invalid_result = _result().model_copy(update={"decision": "BUY"})
+    else:
+        invalid_result = _result().model_copy(
+            update={
+                "confirmed_facts": [
+                    CitedClaim(
+                        claim="当前 OI 已上升",
+                        evidence_refs=[f"whysignal:observation:{'a' * 64}"],
+                    ).model_copy(update={"evidence_refs": []})
+                ]
+            }
+        )
+    investigator = Investigator(StaticProvider(invalid_result))
+
+    result = await investigator.investigate(_request("当前 OI 已上升"))
+
+    assert result.decision == "INCONCLUSIVE"
+    assert "INVALID_MODEL_OUTPUT" in result.explanation
 
 
 @pytest.mark.asyncio
@@ -228,6 +299,17 @@ class SlowProvider:
         """模拟无法在预算内返回的远端模型。"""
         await asyncio.sleep(0.1)
         return _result()
+
+
+class StaticProvider:
+    """原样返回预设结果，用于测试 Provider 信任边界。"""
+
+    def __init__(self, result: InvestigationResult) -> None:
+        self._result = result
+
+    async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+        """忽略请求并返回可能被 model_copy 污染的实例。"""
+        return self._result
 
 
 class RecordingResponses:

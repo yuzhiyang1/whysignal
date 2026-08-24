@@ -17,6 +17,8 @@ from whysignal.evidence.models import (
     EvidenceKind,
     EvidenceObservation,
     EvidenceRelationType,
+    EvidenceRuleCondition,
+    EvidenceSignalCandidate,
     ExportFormat,
 )
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
@@ -222,6 +224,65 @@ def test_real_semantica_jsonld_relations_match_raw_lineage(tmp_path: Path) -> No
     assert set(root_entry["used_entities"]) == domain_used == {decision_ref.entity_id}
     assert root_entry["activity_id"] == dependent_activity_id
     assert root_entry["agent_id"] == "whysignal:agent:market-investigator"
+
+
+def test_candidate_and_decision_keep_explicit_provenance_roles(tmp_path: Path) -> None:
+    """Candidate 派生链和 Decision 实际使用引用必须保持不同 PROV-O 语义。"""
+    adapter = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    observation_ref = adapter.record_observation(_observation())
+    feature_ref = adapter.record_derivation(_feature(), [observation_ref])
+    condition = EvidenceRuleCondition(
+        external_id="condition:oi-rise:candidate-a",
+        evaluated_at=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+        name="OI_RISE",
+        passed=True,
+        content_hash=sha256(b"condition-oi-rise").hexdigest(),
+    )
+    condition_ref = adapter.record_rule_condition(condition, feature_ref)
+    candidate = EvidenceSignalCandidate(
+        external_id="candidate:a" * 1,
+        created_at=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+        rule_version="signal-rule-v1",
+        content_hash=sha256(b"candidate-a").hexdigest(),
+    )
+    candidate_ref = adapter.record_candidate(candidate, feature_ref, [condition_ref])
+    decision_ref = adapter.record_decision(
+        _decision(),
+        candidate_ref,
+        [feature_ref, condition_ref],
+    )
+    bundle_path = adapter.export_bundle(
+        decision_ref,
+        tmp_path / "candidate-decision.json",
+        ExportFormat.JSON,
+    )
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    normalized_graph = _parse_jsonld(bundle["semantica_prov_jsonld"])
+    prov = Namespace("http://www.w3.org/ns/prov#")
+
+    assert condition_ref.kind is EvidenceKind.RULE_CONDITION
+    assert candidate_ref.kind is EvidenceKind.SIGNAL_CANDIDATE
+    assert set(
+        normalized_graph.objects(
+            _semantica_uri(candidate_ref.entity_id), prov.wasDerivedFrom
+        )
+    ) == {
+        _semantica_uri(feature_ref.entity_id),
+        _semantica_uri(condition_ref.entity_id),
+    }
+    assert set(
+        normalized_graph.objects(
+            _semantica_uri(decision_ref.entity_id), prov.wasDerivedFrom
+        )
+    ) == {_semantica_uri(candidate_ref.entity_id)}
+    assert set(
+        normalized_graph.objects(
+            _semantica_uri(_decision_activity_id(decision_ref.entity_id)), prov.used
+        )
+    ) == {
+        _semantica_uri(feature_ref.entity_id),
+        _semantica_uri(condition_ref.entity_id),
+    }
 
 
 def _observation() -> EvidenceObservation:

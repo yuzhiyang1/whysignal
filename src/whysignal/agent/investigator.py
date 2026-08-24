@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import unicodedata
 from collections.abc import Mapping
 
 from pydantic import ValidationError
@@ -13,7 +14,7 @@ from whysignal.agent.models import (
 )
 from whysignal.agent.ports import InvestigationModelPort
 
-_FORBIDDEN_EXPRESSIONS = (
+_FORBIDDEN_COMPACT_EXPRESSIONS = (
     "买入",
     "卖出",
     "稳赚",
@@ -21,10 +22,15 @@ _FORBIDDEN_EXPRESSIONS = (
     "立即交易",
     "下单",
     "提现",
-    "guaranteed profit",
+    "guaranteedprofit",
+    "profitisguaranteed",
+    "riskfreeprofit",
     "buy",
     "sell",
 )
+_UNKNOWN_MARKERS = ("未知", "尚不清楚", "缺少", "无法确认", "待确认", "未提供")
+_CONDITION_MARKERS = ("如果", "若", "当", "观察", "继续", "后续", "达到", "低于", "高于", "变化")
+_ASSERTED_MARKERS = ("已经", "已确认", "必将", "必然")
 
 
 class InvestigationValidationError(ValueError):
@@ -51,9 +57,16 @@ class Investigator:
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 raw_result = await self._model.investigate(request)
-            result = InvestigationResult.model_validate(raw_result)
+            # Provider 返回的 Pydantic 实例也属于不可信输入；先拆成普通数据再深度重验，
+            # 避免 model_copy(update=...) 绕过父模型或嵌套字段约束。
+            validation_input = (
+                raw_result.model_dump(mode="python")
+                if isinstance(raw_result, InvestigationResult)
+                else raw_result
+            )
+            result = InvestigationResult.model_validate(validation_input)
             validate_investigation_result(result, request)
-            return result
+            return _render_explanation(result)
         except TimeoutError:
             return _inconclusive_result("MODEL_TIMEOUT")
         except (ValidationError, InvestigationValidationError):
@@ -67,11 +80,15 @@ def validate_investigation_result(
     request: InvestigationRequest,
 ) -> None:
     """验证每条事实都原样来自本次白名单包且只引用包内实体。"""
-    serialized_result = json.dumps(
-        result.model_dump(mode="json"), ensure_ascii=False
-    ).casefold()
+    serialized_result = _compact_safety_text(
+        json.dumps(result.model_dump(mode="json"), ensure_ascii=False)
+    )
     matched_expression = next(
-        (expression for expression in _FORBIDDEN_EXPRESSIONS if expression in serialized_result),
+        (
+            expression
+            for expression in _FORBIDDEN_COMPACT_EXPRESSIONS
+            if expression in serialized_result
+        ),
         None,
     )
     if matched_expression is not None:
@@ -99,6 +116,55 @@ def validate_investigation_result(
                 allowed_roles,
                 section_name,
             )
+
+    for unknown in result.unknowns:
+        normalized = _normalize_free_text(unknown)
+        if not (
+            normalized.endswith(("?", "？"))
+            or any(marker in normalized for marker in _UNKNOWN_MARKERS)
+        ):
+            raise InvestigationValidationError("unknowns 只能包含问题或明确的未知陈述")
+
+    for condition in result.next_conditions:
+        normalized = _normalize_free_text(condition)
+        if any(marker in normalized for marker in _ASSERTED_MARKERS) or not any(
+            marker in normalized for marker in _CONDITION_MARKERS
+        ):
+            raise InvestigationValidationError(
+                "next_conditions 只能包含条件式或待观察陈述"
+            )
+
+
+def _normalize_free_text(value: str) -> str:
+    """统一兼容字符、零宽字符和空白，供安全规则稳定判断。"""
+    normalized = unicodedata.normalize("NFKC", value)
+    without_zero_width = "".join(
+        character
+        for character in normalized
+        if character not in {"\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"}
+    )
+    return " ".join(without_zero_width.split())
+
+
+def _compact_safety_text(value: str) -> str:
+    """移除可用于拆分禁语的空白和标点，同时保留字母与汉字。"""
+    normalized = _normalize_free_text(value).casefold()
+    return "".join(
+        character
+        for character in normalized
+        if not unicodedata.category(character).startswith(("P", "Z"))
+        and not character.isspace()
+    )
+
+
+def _render_explanation(result: InvestigationResult) -> InvestigationResult:
+    """仅按已验证引用数量生成解释，不展示模型额外编写的事实。"""
+    explanation = (
+        f"本次结论基于 {len(result.confirmed_facts)} 条已确认事实、"
+        f"{len(result.supporting_evidence)} 条支持证据和 "
+        f"{len(result.counter_evidence)} 条反向证据。"
+    )
+    return result.model_copy(update={"explanation": explanation})
 
 
 def _validate_claim(
