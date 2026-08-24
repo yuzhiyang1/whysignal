@@ -167,12 +167,24 @@ class EvidenceRelation:
 
 
 @dataclass(frozen=True, slots=True)
+class EvidenceLineageEntry:
+    """依据链读取 DTO，补充 Semantica 已持久化的可公开调查语义。"""
+
+    ref: EvidenceRef
+    source: str | None
+    formula_version: str | None
+    rule_version: str | None
+    agent_decision: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceLineage:
     """从根证据向上游追溯得到的业务无关依据链。"""
 
     root_ref: EvidenceRef
     refs: tuple[EvidenceRef, ...]
     relations: tuple[EvidenceRelation, ...]
+    entries: tuple[EvidenceLineageEntry, ...] = ()
 
     def related_ids(self, relation_type: EvidenceRelationType) -> tuple[str, ...]:
         """返回根实体或其生成活动在指定关系下直接引用的 ID。"""

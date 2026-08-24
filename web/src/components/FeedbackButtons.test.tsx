@@ -58,4 +58,42 @@ describe('FeedbackButtons', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('尚未记录')
     expect(screen.getByRole('button', { name: '噪声' })).toBeEnabled()
   })
+
+  it('按反馈 kind 分别跟踪并发请求，快速切换也不重复发送 NOISE', async () => {
+    let resolveNoise!: (response: Response) => void
+    const noiseResponse = new Promise<Response>((resolve) => { resolveNoise = resolve })
+    const feedbackTypes: string[] = []
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const feedbackType = JSON.parse(String(init?.body)).feedback_type as string
+      feedbackTypes.push(feedbackType)
+      if (feedbackType === 'NOISE' && feedbackTypes.filter((item) => item === 'NOISE').length === 1) {
+        return noiseResponse
+      }
+      return new Response(JSON.stringify({
+        id: crypto.randomUUID(), signal_id: signalId, feedback_type: feedbackType,
+        comment: null, created_at: '2026-08-24T10:05:00Z',
+      }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <FeedbackButtons signalId={signalId} />
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: '噪声' }))
+    await user.click(screen.getByRole('button', { name: '有价值' }))
+    await user.click(screen.getByRole('button', { name: /^噪声/ }))
+
+    expect(feedbackTypes.filter((item) => item === 'NOISE')).toHaveLength(1)
+    expect(feedbackTypes.filter((item) => item === 'VALUABLE')).toHaveLength(1)
+
+    resolveNoise(new Response(JSON.stringify({
+      id: crypto.randomUUID(), signal_id: signalId, feedback_type: 'NOISE',
+      comment: null, created_at: '2026-08-24T10:05:01Z',
+    }), { status: 201, headers: { 'Content-Type': 'application/json' } }))
+    expect(await screen.findByRole('button', { name: '噪声 · 已提交' })).toBeDisabled()
+  })
 })

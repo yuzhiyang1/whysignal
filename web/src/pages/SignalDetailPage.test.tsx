@@ -75,6 +75,10 @@ describe('SignalDetailPage', () => {
             kind: 'AgentDecision',
             occurred_at: '2026-08-24T10:00:00Z',
             content_hash: 'c'.repeat(64),
+            source: 'whysignal:agent-decision',
+            formula_version: null,
+            rule_version: 'short_crowding.v1',
+            agent_decision: 'INCONCLUSIVE',
           },
           references: [
             {
@@ -82,18 +86,30 @@ describe('SignalDetailPage', () => {
               kind: 'AgentDecision',
               occurred_at: '2026-08-24T10:00:00Z',
               content_hash: 'c'.repeat(64),
+              source: 'whysignal:agent-decision',
+              formula_version: null,
+              rule_version: 'short_crowding.v1',
+              agent_decision: 'INCONCLUSIVE',
             },
             {
               entity_id: featureRef,
               kind: 'DerivedFeature',
               occurred_at: '2026-08-24T09:59:55Z',
               content_hash: 'b'.repeat(64),
+              source: 'whysignal:derived-feature',
+              formula_version: 'feature-formula.v1',
+              rule_version: null,
+              agent_decision: null,
             },
             {
               entity_id: observationRef,
               kind: 'Observation',
               occurred_at: '2026-08-24T09:59:40Z',
               content_hash: 'a'.repeat(64),
+              source: 'okx-public-api',
+              formula_version: null,
+              rule_version: null,
+              agent_decision: null,
             },
           ],
           relations: [
@@ -119,12 +135,22 @@ describe('SignalDetailPage', () => {
 
     const timeline = await screen.findByLabelText('证据时间线')
     const entries = within(timeline).getAllByRole('listitem')
-    expect(entries[0]).toHaveTextContent('原始观测')
-    expect(entries[1]).toHaveTextContent('派生特征')
-    expect(entries[2]).toHaveTextContent('Agent decision')
-    expect(timeline).toHaveTextContent('派生公式版本：API 未公开')
-    expect(timeline).toHaveTextContent('规则版本：short_crowding.v1')
+    expect(entries[0]).toHaveTextContent('来源：okx-public-api')
+    expect(entries[0]).toHaveTextContent('派生公式：无派生公式')
+    expect(entries[1]).toHaveTextContent('来源：whysignal:derived-feature')
+    expect(entries[1]).toHaveTextContent('派生公式：feature-formula.v1')
+    expect(entries[2]).toHaveTextContent('来源：whysignal:agent-decision')
+    expect(entries[2]).toHaveTextContent('规则版本：short_crowding.v1')
+    expect(entries[2]).toHaveTextContent('Agent decision：INCONCLUSIVE')
+    expect(timeline).not.toHaveTextContent('API 未公开')
     expect(timeline).toHaveTextContent('完整性校验通过 · 3 条')
+
+    await user.click(screen.getByRole('button', { name: '收起证据时间线' }))
+    expect(screen.queryByLabelText('证据时间线')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '展开证据时间线' }))
+    expect(await screen.findByLabelText('证据时间线')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/evidence'))).toHaveLength(1)
   })
 
   it('pending 信号明确说明不是终态结论', async () => {

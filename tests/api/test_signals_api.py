@@ -21,6 +21,7 @@ from whysignal.evidence.models import (
     EvidenceDecision,
     EvidenceKind,
     EvidenceLineage,
+    EvidenceLineageEntry,
     EvidenceObservation,
     EvidenceRef,
     EvidenceRelation,
@@ -335,6 +336,22 @@ async def test_signal_evidence_returns_lineage_and_integrity_without_storage_pat
                     object_id=source_ref.entity_id,
                 ),
             ),
+            entries=(
+                EvidenceLineageEntry(
+                    ref=source_ref,
+                    source="okx-public-api",
+                    formula_version=None,
+                    rule_version=None,
+                    agent_decision=None,
+                ),
+                EvidenceLineageEntry(
+                    ref=decision_ref,
+                    source="whysignal:agent-decision",
+                    formula_version=None,
+                    rule_version="short_crowding.v1",
+                    agent_decision="INCONCLUSIVE",
+                ),
+            ),
         )
     )
     async with session_factory() as session:
@@ -375,6 +392,11 @@ async def test_signal_evidence_returns_lineage_and_integrity_without_storage_pat
     assert response.status_code == 200
     assert response.json()["root_ref"]["entity_id"] == decision_ref.entity_id
     assert response.json()["references"][0]["entity_id"] == source_ref.entity_id
+    assert response.json()["references"][0]["source"] == "okx-public-api"
+    assert response.json()["references"][0]["formula_version"] is None
+    assert response.json()["root_ref"]["source"] == "whysignal:agent-decision"
+    assert response.json()["root_ref"]["rule_version"] == "short_crowding.v1"
+    assert response.json()["root_ref"]["agent_decision"] == "INCONCLUSIVE"
     assert response.json()["relations"][0]["relation_type"] == "used"
     assert response.json()["integrity"] == {"valid": True, "checked_entries": 2}
     assert "storage" not in response.text.lower()

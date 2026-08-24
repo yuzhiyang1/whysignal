@@ -65,6 +65,34 @@ def test_derived_feature_lineage_contains_observation(tmp_path: Path) -> None:
     )
 
 
+def test_lineage_read_entries_expose_persisted_investigation_metadata(
+    tmp_path: Path,
+) -> None:
+    """读取链必须返回真实 source、公式、规则和 Agent decision，不以 kind 代替。"""
+    adapter = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    observation_ref = adapter.record_observation(_observation())
+    feature = replace(
+        _feature(),
+        metadata={"value": "3.1", "formula_version": "feature-formula.v1"},
+    )
+    feature_ref = adapter.record_derivation(feature, [observation_ref])
+    decision_ref = adapter.record_decision(
+        _decision(),
+        [feature_ref, observation_ref],
+    )
+
+    lineage = adapter.get_lineage(decision_ref)
+    entries = {entry.ref.entity_id: entry for entry in lineage.entries}
+
+    assert entries[observation_ref.entity_id].source == "okx-public-api"
+    assert entries[observation_ref.entity_id].formula_version is None
+    assert entries[feature_ref.entity_id].source == "whysignal:derived-feature"
+    assert entries[feature_ref.entity_id].formula_version == "feature-formula.v1"
+    assert entries[decision_ref.entity_id].source == "whysignal:agent-decision"
+    assert entries[decision_ref.entity_id].rule_version == "oi_investigation.v1"
+    assert entries[decision_ref.entity_id].agent_decision == "INCONCLUSIVE"
+
+
 def test_tampered_sqlite_copy_fails_integrity(tmp_path: Path) -> None:
     provenance_path = tmp_path / "provenance.db"
     adapter = SemanticaAdapter(provenance_path, tmp_path / "agent_state")

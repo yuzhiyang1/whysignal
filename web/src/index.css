@@ -74,7 +74,7 @@ h2 { margin-bottom: 12px; font-size: 1.35rem; line-height: 1.2; }
 .signal-card__instrument { margin: 18px 0 5px; color: var(--brick); font: 700 0.72rem/1.2 ui-monospace, "Cascadia Code", monospace; letter-spacing: 0.1em; }
 .signal-card h2 { max-width: 760px; margin-bottom: 16px; font-size: clamp(1.35rem, 3vw, 2rem); }
 .status { display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px; border: 1px solid currentColor; background: white; font-weight: 800; }
-.status--notified { color: var(--green); }
+.status--notified, .status--evaluated { color: var(--green); }
 .status--candidate, .status--investigating { color: var(--blue); }
 .status--suppressed { color: var(--brick); }
 .status--inconclusive { color: var(--amber); }

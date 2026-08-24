@@ -25,6 +25,7 @@ from whysignal.evidence.models import (
     EvidenceFeature,
     EvidenceKind,
     EvidenceLineage,
+    EvidenceLineageEntry,
     EvidenceObservation,
     EvidenceRef,
     EvidenceRelation,
@@ -399,7 +400,13 @@ class SemanticaAdapter:
             for entry in raw_entries
             for relation in self._relations_from_entry(entry)
         )
-        return EvidenceLineage(root_ref=root_ref, refs=refs, relations=relations)
+        entries = tuple(self._lineage_entry_from_entry(entry) for entry in raw_entries)
+        return EvidenceLineage(
+            root_ref=root_ref,
+            refs=refs,
+            relations=relations,
+            entries=entries,
+        )
 
     def verify_integrity(self, ref: EvidenceRef) -> IntegrityResult:
         """验证证据行、全局哈希链和本地决策状态。"""
@@ -625,6 +632,42 @@ class SemanticaAdapter:
             kind=EvidenceKind(str(entry["entity_type"])),
             occurred_at=datetime.fromisoformat(str(metadata["occurred_at"])),
             content_hash=str(metadata["content_hash"]),
+        )
+
+    @classmethod
+    def _lineage_entry_from_entry(
+        cls,
+        entry: dict[str, Any],
+    ) -> EvidenceLineageEntry:
+        """从已校验的 Semantica 行恢复可公开读取语义，不暴露完整 metadata。"""
+        ref = cls._ref_from_entry(entry)
+        metadata = entry.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            raise ValueError("Semantica metadata 不是 JSON 对象")
+        payload = metadata.get("payload") or {}
+        if not isinstance(payload, dict):
+            raise ValueError("Semantica payload 不是 JSON 对象")
+        raw_source = _optional_nonblank_str(entry.get("source_document"))
+        source = (
+            raw_source.rsplit("#sha256=", maxsplit=1)[0]
+            if raw_source is not None
+            else None
+        )
+        formula_version = _optional_nonblank_str(payload.get("formula_version"))
+        rule_version = _optional_nonblank_str(metadata.get("rule_version"))
+        if rule_version is None:
+            rule_version = _optional_nonblank_str(payload.get("rule_version"))
+        agent_decision = (
+            _optional_nonblank_str(metadata.get("outcome"))
+            if ref.kind is EvidenceKind.AGENT_DECISION
+            else None
+        )
+        return EvidenceLineageEntry(
+            ref=ref,
+            source=source,
+            formula_version=formula_version,
+            rule_version=rule_version,
+            agent_decision=agent_decision,
         )
 
     @staticmethod
@@ -1093,6 +1136,13 @@ def _source_with_hash(
         f"{source}#sha256={content_hash}"
         f"&metadata_sha256={_metadata_hash(metadata)}"
     )
+
+
+def _optional_nonblank_str(value: object) -> str | None:
+    """只公开真实持久化的非空字符串，缺失或类型异常统一返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value
 
 
 def _metadata_hash(metadata: dict[str, Any]) -> str:

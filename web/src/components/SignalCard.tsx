@@ -9,6 +9,7 @@ const statusLabels: Record<SignalStatus, string> = {
   NOTIFIED: '已通知',
   SUPPRESSED: '已抑制',
   INCONCLUSIVE: '结论不足',
+  EVALUATED: '已复核',
 }
 
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
@@ -51,7 +52,13 @@ export default function SignalCard({ signal }: { signal: SignalListItem }) {
         </div>
         <div>
           <dt>调查置信度</dt>
-          <dd>{detail.data?.confidence == null ? '待调查' : `置信度 ${Math.round(detail.data.confidence * 100)}%`}</dd>
+          <dd>
+            {detail.isPending && '读取中…'}
+            {detail.isError && '置信度不可用'}
+            {detail.data?.confidence != null && `置信度 ${Math.round(detail.data.confidence * 100)}%`}
+            {detail.data?.confidence == null && detail.data?.pending && detail.data.status === 'INVESTIGATING' && '待调查'}
+            {detail.data?.confidence == null && detail.data && detail.data.status !== 'INVESTIGATING' && '置信度不可用'}
+          </dd>
         </div>
       </dl>
     </article>

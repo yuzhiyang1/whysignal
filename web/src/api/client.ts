@@ -4,6 +4,7 @@ export type SignalStatus =
   | 'NOTIFIED'
   | 'SUPPRESSED'
   | 'INCONCLUSIVE'
+  | 'EVALUATED'
 
 export interface ApiClaim {
   claim: string
@@ -66,6 +67,10 @@ export interface EvidenceReference {
   kind: 'Observation' | 'DerivedFeature' | 'RuleCondition' | 'SignalCandidate' | 'AgentDecision'
   occurred_at: string
   content_hash: string
+  source: string | null
+  formula_version: string | null
+  rule_version: string | null
+  agent_decision: string | null
 }
 
 export interface EvidenceRelation {

@@ -33,14 +33,18 @@ export default function EvidenceTimeline({
         <span className="integrity-badge">✓ 完整性校验通过 · {evidence.integrity.checked_entries} 条</span>
       </div>
       <p className="contract-note">
-        规则版本：{ruleVersion} · 派生公式版本：API 未公开
+        当前信号规则版本：{ruleVersion} · 以下字段来自已校验的持久化依据
       </p>
       <ol className="evidence-timeline">
         {ordered.map((reference) => (
           <li key={reference.entity_id}>
             <div className="evidence-timeline__marker" aria-hidden="true" />
             <div>
-              <p className="evidence-timeline__kind">来源：{kindLabels[reference.kind]}</p>
+              <p className="evidence-timeline__kind">类型：{kindLabels[reference.kind]}</p>
+              <p>来源：{reference.source ?? '来源未记录'}</p>
+              <p>派生公式：{reference.formula_version ?? '无派生公式'}</p>
+              {reference.rule_version && <p>规则版本：{reference.rule_version}</p>}
+              {reference.agent_decision && <p>Agent decision：{reference.agent_decision}</p>}
               <time dateTime={reference.occurred_at}>{dateFormatter.format(new Date(reference.occurred_at))}</time>
               <code title={reference.entity_id}>{reference.entity_id}</code>
               <p className="hash">SHA-256 {reference.content_hash.slice(0, 12)}…</p>

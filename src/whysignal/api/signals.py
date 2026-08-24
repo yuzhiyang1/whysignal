@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from whysignal.agent.models import CitedClaim, InvestigationResult
 from whysignal.api.dependencies import AppDependencies
-from whysignal.evidence.models import EvidenceKind, EvidenceRef
+from whysignal.evidence.models import EvidenceKind, EvidenceLineageEntry, EvidenceRef
 from whysignal.evidence.port import EvidencePort
 from whysignal.persistence.models import SignalRecord
 from whysignal.persistence.repositories import UserFeedbackRepository
@@ -103,6 +103,10 @@ class EvidenceReferenceResponse(BaseModel):
     kind: EvidenceKind
     occurred_at: datetime
     content_hash: str
+    source: str | None
+    formula_version: str | None
+    rule_version: str | None
+    agent_decision: str | None
 
 
 class EvidenceRelationResponse(BaseModel):
@@ -274,9 +278,16 @@ async def get_signal_evidence(
         lineage = await asyncio.to_thread(evidence_port.get_lineage, root_ref)
     except Exception as error:  # noqa: BLE001 - 外部存储细节不得进入 HTTP 响应
         raise _api_error(409, "EVIDENCE_UNAVAILABLE", "信号依据暂时不可用") from error
+    entries_by_id = {entry.ref.entity_id: entry for entry in lineage.entries}
     return SignalEvidenceResponse(
-        root_ref=_reference_response(lineage.root_ref),
-        references=[_reference_response(ref) for ref in lineage.refs],
+        root_ref=_reference_response(
+            lineage.root_ref,
+            entries_by_id.get(lineage.root_ref.entity_id),
+        ),
+        references=[
+            _reference_response(ref, entries_by_id.get(ref.entity_id))
+            for ref in lineage.refs
+        ],
         relations=[
             EvidenceRelationResponse(
                 relation_type=relation.relation_type.value,
@@ -416,13 +427,20 @@ def _evidence_ref(payload: dict[str, object]) -> EvidenceRef:
     )
 
 
-def _reference_response(ref: EvidenceRef) -> EvidenceReferenceResponse:
+def _reference_response(
+    ref: EvidenceRef,
+    entry: EvidenceLineageEntry | None = None,
+) -> EvidenceReferenceResponse:
     """显式选择 EvidenceRef 的公共字段。"""
     return EvidenceReferenceResponse(
         entity_id=ref.entity_id,
         kind=ref.kind,
         occurred_at=ref.occurred_at,
         content_hash=ref.content_hash,
+        source=entry.source if entry is not None else None,
+        formula_version=entry.formula_version if entry is not None else None,
+        rule_version=entry.rule_version if entry is not None else None,
+        agent_decision=entry.agent_decision if entry is not None else None,
     )
 
 

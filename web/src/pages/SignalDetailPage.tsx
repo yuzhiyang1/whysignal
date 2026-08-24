@@ -12,6 +12,7 @@ const statusLabels: Record<SignalStatus, string> = {
   NOTIFIED: '已通知',
   SUPPRESSED: '已抑制',
   INCONCLUSIVE: '结论不足',
+  EVALUATED: '已复核',
 }
 
 function ClaimSection({
@@ -71,6 +72,8 @@ export default function SignalDetailPage() {
     queryKey: ['signal-evidence', signalId],
     queryFn: () => signalApi.evidence(detail.data!.evidence_url),
     enabled: evidenceExpanded && Boolean(detail.data),
+    // 信号证据由 content hash 标识，同一详情页内收起再展开无需重复校验请求。
+    staleTime: Number.POSITIVE_INFINITY,
   })
 
   if (detail.isPending) {
@@ -129,7 +132,9 @@ export default function SignalDetailPage() {
       </button>
       {evidenceExpanded && evidence.isPending && <p className="page-state" role="status">正在校验证据完整性…</p>}
       {evidenceExpanded && evidence.isError && <p className="page-state page-state--error" role="alert">{evidenceErrorMessage(evidence.error)}</p>}
-      {evidence.data && <EvidenceTimeline evidence={evidence.data} ruleVersion={signal.rule_version} />}
+      {evidenceExpanded && evidence.data && (
+        <EvidenceTimeline evidence={evidence.data} ruleVersion={signal.rule_version} />
+      )}
       <FeedbackButtons signalId={signal.id} />
     </main>
   )
