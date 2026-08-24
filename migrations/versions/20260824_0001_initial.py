@@ -38,8 +38,7 @@ def upgrade() -> None:
         sa.Column("instrument", sa.String(length=32), nullable=False),
         sa.Column("observed_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("kind", sa.String(length=64), nullable=False),
-        sa.Column("idempotency_key", sa.String(length=64), nullable=False),
-        sa.Column("numeric_value", sa.Numeric(asdecimal=True), nullable=True),
+        sa.Column("numeric_value", sa.Float(), nullable=True),
         sa.Column("unit", sa.String(length=32), nullable=True),
         sa.Column("snapshot", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         _CREATED_AT.copy(),
@@ -48,7 +47,13 @@ def upgrade() -> None:
             name="ck_market_observations_supported_instrument",
         ),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("idempotency_key", name="uq_market_observation_idempotency_key"),
+        sa.UniqueConstraint(
+            "source",
+            "instrument",
+            "observed_at",
+            "kind",
+            name="uq_market_observation_source_instrument_time_kind",
+        ),
     )
     op.create_table(
         "derived_features",

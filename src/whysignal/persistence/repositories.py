@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from whysignal.evidence.models import JsonValue
+from whysignal.persistence.market_observation_keys import build_market_observation_key
 from whysignal.persistence.models import (
     MarketObservationRecord,
     NotificationAttemptRecord,
@@ -45,13 +46,16 @@ class MarketObservationRepository:
         _require_supported_instrument(instrument)
         _require_utc(observed_at, "observed_at")
         requested_snapshot = dict(snapshot or {})
-        idempotency_key = _market_observation_idempotency_key(
+        key_details = build_market_observation_key(
             source=source,
             instrument=instrument,
             observed_at=observed_at,
             kind=kind,
             snapshot=requested_snapshot,
         )
+        if kind == "COLLECTION_GAP" and key_details.missing_gap_fields:
+            missing_fields = ", ".join(key_details.missing_gap_fields)
+            raise ValueError(f"COLLECTION_GAP 必须包含非空字段：{missing_fields}")
         statement = (
             insert(MarketObservationRecord)
             .values(
@@ -59,7 +63,7 @@ class MarketObservationRepository:
                 instrument=instrument,
                 observed_at=observed_at,
                 kind=kind,
-                idempotency_key=idempotency_key,
+                idempotency_key=key_details.key,
                 numeric_value=numeric_value,
                 unit=unit,
                 snapshot=requested_snapshot,
@@ -73,33 +77,12 @@ class MarketObservationRepository:
 
         existing = await self._session.scalar(
             select(MarketObservationRecord).where(
-                MarketObservationRecord.idempotency_key == idempotency_key,
+                MarketObservationRecord.idempotency_key == key_details.key,
             )
         )
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("行情幂等冲突后未找到原记录")
         return existing
-
-
-def _market_observation_idempotency_key(
-    *,
-    source: str,
-    instrument: str,
-    observed_at: datetime,
-    kind: str,
-    snapshot: Mapping[str, JsonValue],
-) -> str:
-    """生成稳定 observation 键；gap 额外区分类别和失败端点。"""
-    parts = [source, instrument, observed_at.isoformat(), kind]
-    if kind == "COLLECTION_GAP":
-        category = snapshot.get("category")
-        endpoint = snapshot.get("endpoint")
-        if not isinstance(category, str) or not category.strip():
-            raise ValueError("COLLECTION_GAP 必须包含非空 category")
-        if endpoint is not None and not isinstance(endpoint, str):
-            raise ValueError("COLLECTION_GAP endpoint 必须是字符串或 null")
-        parts.extend((category, endpoint or ""))
-    return sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
 class UserFeedbackRepository:
