@@ -1,20 +1,164 @@
-"""WhySignal FastAPI 应用工厂。"""
+"""WhySignal FastAPI 应用工厂与资源生命周期。"""
 
-from fastapi import FastAPI
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
 
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from whysignal.agent.fake_provider import FakeInvestigationProvider
+from whysignal.api.dependencies import AppDependencies
 from whysignal.api.health import router as health_router
+from whysignal.api.signals import router as signals_router
 from whysignal.config import Settings
+from whysignal.evidence.semantica_adapter import SemanticaAdapter
+from whysignal.features.engine import FeatureEngine
+from whysignal.market.collector import MarketCollector
+from whysignal.market.okx_client import OkxPublicMarketClient
+from whysignal.notifications.feishu_webhook import FeishuWebhookClient
+from whysignal.notifications.service import NotificationService
+from whysignal.persistence.session import create_session_factory
+from whysignal.rules.models import ShortCrowdingConfig
+from whysignal.signals.service import SignalInvestigationService
+from whysignal.worker.jobs import ObservationJob, TransactionalMarketObservationWriter
+from whysignal.worker.scheduler import ObservationScheduler
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    dependencies: AppDependencies | None = None,
+) -> FastAPI:
     """创建仅支持演示模式的 WhySignal HTTP 应用。
 
     允许测试传入配置实例，生产入口则在应用创建时验证环境配置。
     """
-    app = FastAPI(title="WhySignal", version="0.1.0")
-    app.state.settings = settings or Settings()
+    effective_settings = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        """启动时创建外部资源，关闭时等待 job、flush 证据并释放连接。"""
+        runtime = dependencies or await _build_runtime_dependencies(effective_settings)
+        application.state.dependencies = runtime
+        if runtime.scheduler is not None:
+            runtime.scheduler.start()
+        try:
+            yield
+        finally:
+            try:
+                if runtime.scheduler is not None:
+                    await runtime.scheduler.shutdown()
+            finally:
+                if runtime.close is not None:
+                    await runtime.close()
+
+    app = FastAPI(title="WhySignal", version="0.1.0", lifespan=lifespan)
+    app.state.settings = effective_settings
+    if dependencies is not None:
+        # 无 lifespan 的 ASGI 单元测试仍可使用显式注入，不会创建真实资源。
+        app.state.dependencies = dependencies
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        request: Request, error: RequestValidationError
+    ) -> JSONResponse:
+        """稳定归类 422，且不回显可能包含敏感内容的请求输入。"""
+        del request
+        fields = [
+            ".".join(str(part) for part in item["loc"])
+            for item in error.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "请求参数无效",
+                    "fields": fields,
+                }
+            },
+        )
+
     app.include_router(health_router)
+    app.include_router(signals_router)
     return app
+
+
+async def _build_runtime_dependencies(settings: Settings) -> AppDependencies:
+    """仅在 lifespan 启动阶段组装生产依赖，不在模块 import 时连接外部系统。"""
+    engine, session_factory = create_session_factory(settings.database_url)
+    semantica_root = Path(settings.semantica_path)
+    try:
+        evidence = await asyncio.to_thread(
+            SemanticaAdapter,
+            semantica_root / "provenance.db",
+            semantica_root / "agent_state",
+        )
+        okx = OkxPublicMarketClient()
+        feishu = (
+            FeishuWebhookClient(settings.feishu_webhook_url)
+            if settings.feishu_webhook_url
+            else None
+        )
+        writer = TransactionalMarketObservationWriter(session_factory)
+        investigation = SignalInvestigationService(
+            session_factory,
+            evidence,
+            FakeInvestigationProvider(),
+        )
+        notification = NotificationService(
+            session_factory,
+            feishu,
+            web_base_url=settings.web_base_url,
+        )
+        rule_config = _default_rule_config()
+        job = ObservationJob(
+            session_factory=session_factory,
+            collector=MarketCollector(
+                okx,
+                writer,
+                max_staleness_seconds=30,
+            ),
+            feature_engine=FeatureEngine(),
+            rule_config=rule_config,
+            investigation_service=investigation,
+            notification_service=notification,
+        )
+        scheduler = ObservationScheduler(job, evidence)
+    except Exception:
+        await engine.dispose()
+        raise
+
+    async def close_resources() -> None:
+        """在 scheduler 已等待完成后关闭 HTTP 连接和数据库连接池。"""
+        await okx.aclose()
+        if feishu is not None:
+            await feishu.aclose()
+        await engine.dispose()
+
+    return AppDependencies(
+        session_factory=session_factory,
+        evidence_port=evidence,
+        scheduler=scheduler,
+        close=close_resources,
+    )
+
+
+def _default_rule_config() -> ShortCrowdingConfig:
+    """返回明确标注未验证的单一演示规则阈值。"""
+    return ShortCrowdingConfig(
+        version="short_crowding.v1",
+        validation_status="UNVALIDATED_DEMO_DEFAULT",
+        window_minutes=30,
+        min_oi_change_pct=Decimal("3"),
+        max_price_change_pct=Decimal("1"),
+        required_negative_funding_samples=3,
+        max_staleness_seconds=30,
+    )
 
 
 app = create_app()

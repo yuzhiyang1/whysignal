@@ -203,6 +203,20 @@ class UserFeedbackRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def find(
+        self, *, signal_id: UUID, feedback_type: str
+    ) -> UserFeedbackRecord | None:
+        """按业务唯一键读取既有反馈，供 API 区分首次创建与重试。"""
+        return cast(
+            UserFeedbackRecord | None,
+            await self._session.scalar(
+                select(UserFeedbackRecord).where(
+                    UserFeedbackRecord.signal_id == signal_id,
+                    UserFeedbackRecord.feedback_type == feedback_type,
+                )
+            ),
+        )
+
     async def get_or_create(
         self,
         *,
@@ -630,6 +644,21 @@ class NotificationRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def find_success(
+        self, *, signal_id: UUID, channel: str
+    ) -> NotificationAttemptRecord | None:
+        """读取一个信号渠道既有的唯一成功结果。"""
+        return cast(
+            NotificationAttemptRecord | None,
+            await self._session.scalar(
+                select(NotificationAttemptRecord).where(
+                    NotificationAttemptRecord.signal_id == signal_id,
+                    NotificationAttemptRecord.channel == channel,
+                    NotificationAttemptRecord.status == "SUCCEEDED",
+                )
+            ),
+        )
+
     async def record_failure(
         self,
         *,
@@ -711,6 +740,14 @@ class NotificationRepository:
         )
         if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
             raise RuntimeError("通知幂等冲突后未找到原记录")
+        expected_payload_hash = notification.response_snapshot.get("payload_hash")
+        if (
+            expected_payload_hash is not None
+            and existing.response_snapshot.get("payload_hash") != expected_payload_hash
+        ):
+            raise NotificationIdempotencyConflict(
+                "通知成功幂等键对应的 payload_hash 不一致"
+            )
         return existing
 
 

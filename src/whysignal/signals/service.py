@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -12,6 +13,7 @@ from hashlib import sha256
 from typing import Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from whysignal.agent.investigator import Investigator
@@ -51,7 +53,12 @@ from whysignal.persistence.repositories import (
     MarketObservationRepository,
     SignalRepository,
 )
-from whysignal.rules.models import RuleCondition, ShortCrowdingConfig, ShortCrowdingResult
+from whysignal.rules.models import (
+    CandidateObservation,
+    RuleCondition,
+    ShortCrowdingConfig,
+    ShortCrowdingResult,
+)
 from whysignal.signals.models import InvestigationPhase, SignalCandidate, SignalStatus
 
 _TERMINAL_STATUSES = frozenset(
@@ -63,6 +70,7 @@ _TERMINAL_STATUSES = frozenset(
     }
 )
 _ExternalResult = TypeVar("_ExternalResult")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +159,43 @@ class SignalInvestigationService:
                 rule_config=rule_config,
                 as_of=as_of,
             )
+
+    async def resume_pending(
+        self, *, limit: int = 100
+    ) -> tuple[SignalInvestigationOutcome, ...]:
+        """从持久化快照恢复 INVESTIGATING，不依赖当前周期生成新 candidate。"""
+        if not 1 <= limit <= 1000:
+            raise ValueError("pending resume limit 必须位于 1 到 1000")
+        async with self._session_factory() as session:
+            signals = tuple(
+                await session.scalars(
+                    select(SignalRecord)
+                    .where(SignalRecord.status == SignalStatus.INVESTIGATING)
+                    .order_by(SignalRecord.created_at, SignalRecord.id)
+                    .limit(limit)
+                )
+            )
+        outcomes: list[SignalInvestigationOutcome] = []
+        for signal in signals:
+            try:
+                features, rule_result, rule_config, as_of = _resume_inputs(signal)
+                outcomes.append(
+                    await self.investigate(
+                        features=features,
+                        rule_result=rule_result,
+                        rule_config=rule_config,
+                        as_of=as_of,
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - 单条破损不能阻断其他 pending
+                logger.error(
+                    "pending investigation 恢复失败 signal_id=%s error_type=%s",
+                    signal.id,
+                    type(error).__name__,
+                )
+        return tuple(outcomes)
 
     async def _investigate_locked(
         self,
@@ -1312,6 +1357,110 @@ def _require_same_candidate_snapshot(
             "候选幂等键对应的既有调查输入不一致："
             + ", ".join(sorted(mismatched_keys))
         )
+
+
+def _resume_inputs(
+    signal: SignalRecord,
+) -> tuple[FeatureResult, ShortCrowdingResult, ShortCrowdingConfig, datetime]:
+    """从调查前固化的 JSON 恢复与首次调用等价的严格领域输入。"""
+    snapshot = signal.snapshot
+    raw_feature = snapshot.get("feature")
+    raw_config = snapshot.get("rule_config")
+    raw_conditions = snapshot.get("conditions")
+    if (
+        not isinstance(raw_feature, dict)
+        or not isinstance(raw_config, dict)
+        or not isinstance(raw_conditions, list)
+    ):
+        raise ValueError("pending 信号缺少 feature/rule_config/conditions 快照")
+    as_of = _snapshot_datetime(snapshot.get("as_of"), "as_of")
+    features = FeatureResult(
+        formula_version=str(raw_feature["formula_version"]),
+        instrument=str(raw_feature["instrument"]),
+        window_start=_snapshot_datetime(raw_feature["window_start"], "window_start"),
+        window_end=_snapshot_datetime(raw_feature["window_end"], "window_end"),
+        latest_observed_at=_snapshot_datetime(
+            raw_feature["latest_observed_at"], "latest_observed_at"
+        ),
+        latest_snapshot_oldest_component_at=_snapshot_datetime(
+            raw_feature["latest_snapshot_oldest_component_at"],
+            "latest_snapshot_oldest_component_at",
+        ),
+        latest_snapshot_latest_component_at=_snapshot_datetime(
+            raw_feature["latest_snapshot_latest_component_at"],
+            "latest_snapshot_latest_component_at",
+        ),
+        oi_change_pct=Decimal(str(raw_feature["oi_change_pct"])),
+        price_change_pct=Decimal(str(raw_feature["price_change_pct"])),
+        negative_funding_count=int(str(raw_feature["negative_funding_count"])),
+        funding_sample_count=int(str(raw_feature["funding_sample_count"])),
+        trailing_negative_funding_count=int(
+            str(raw_feature["trailing_negative_funding_count"])
+        ),
+        realized_range_pct=Decimal(str(raw_feature["realized_range_pct"])),
+    )
+    config = ShortCrowdingConfig(
+        version=str(raw_config["version"]),
+        validation_status=str(raw_config["validation_status"]),
+        window_minutes=int(str(raw_config["window_minutes"])),
+        min_oi_change_pct=Decimal(str(raw_config["min_oi_change_pct"])),
+        max_price_change_pct=Decimal(str(raw_config["max_price_change_pct"])),
+        required_negative_funding_samples=int(
+            str(raw_config["required_negative_funding_samples"])
+        ),
+        max_staleness_seconds=int(str(raw_config["max_staleness_seconds"])),
+    )
+    conditions = tuple(_resume_condition(item) for item in raw_conditions)
+    candidate_key = str(snapshot["candidate_key"])
+    candidate = CandidateObservation(
+        instrument=features.instrument,
+        rule_version=config.version,
+        window_start=features.window_start,
+        window_end=features.window_end,
+        summary=signal.summary,
+        idempotency_key=candidate_key,
+    )
+    rule_result = ShortCrowdingResult(
+        rule_version=config.version,
+        validation_status=config.validation_status,
+        instrument=features.instrument,
+        window_start=features.window_start,
+        window_end=features.window_end,
+        idempotency_key=candidate_key,
+        matched=True,
+        conditions=conditions,
+        candidate=candidate,
+    )
+    return features, rule_result, config, as_of
+
+
+def _resume_condition(payload: object) -> RuleCondition:
+    """恢复一条规则条件并拒绝非对象快照。"""
+    if not isinstance(payload, dict):
+        raise ValueError("pending conditions 包含非对象")
+    actual = payload["actual"]
+    threshold = payload["threshold"]
+    if not isinstance(actual, str | int) or isinstance(actual, bool):
+        raise ValueError("pending condition actual 类型无效")
+    if not isinstance(threshold, str | int) or isinstance(threshold, bool):
+        raise ValueError("pending condition threshold 类型无效")
+    passed = payload["passed"]
+    if not isinstance(passed, bool):
+        raise ValueError("pending condition passed 类型无效")
+    return RuleCondition(
+        name=str(payload["name"]),
+        actual=actual,
+        threshold=threshold,
+        passed=passed,
+    )
+
+
+def _snapshot_datetime(value: object, field_name: str) -> datetime:
+    """解析持久化 UTC 时间，防止恢复过程引入本地时区。"""
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(parsed):
+        raise ValueError(f"pending {field_name} 必须使用 UTC")
+    return parsed
 
 
 def _base_signal_snapshot(

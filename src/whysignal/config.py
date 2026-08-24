@@ -4,8 +4,9 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,7 +30,16 @@ class Settings(BaseSettings):
     model_base_url: str = "https://api.openai.com/v1"
     model_name: str = "gpt-4.1-mini"
     feishu_webhook_url: str = ""
+    web_base_url: str = "http://localhost:5173"
     semantica_path: Path = Path("./data/semantica/")
+
+    @field_validator("feishu_webhook_url")
+    @classmethod
+    def require_fixed_feishu_https_url(cls, value: str) -> str:
+        """仅允许空值或飞书官方固定 HTTPS 自定义机器人地址。"""
+        if value:
+            validate_feishu_webhook_url(value)
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -49,3 +59,19 @@ class Settings(BaseSettings):
         if found_names:
             raise ValueError(f"不接受 OKX 私有凭证：{', '.join(found_names)}")
         return values
+
+
+def validate_feishu_webhook_url(webhook_url: str) -> None:
+    """阻止 webhook 配置指向内网、明文 HTTP 或携带额外动态参数。"""
+    parsed = urlparse(webhook_url)
+    allowed_hosts = {"open.feishu.cn", "open.larksuite.com"}
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in allowed_hosts
+        or parsed.username is not None
+        or parsed.password is not None
+        or not parsed.path.startswith("/open-apis/bot/v2/hook/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("feishu_webhook_url 必须是飞书官方固定 HTTPS webhook URL")

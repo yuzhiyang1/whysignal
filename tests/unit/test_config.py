@@ -21,3 +21,9 @@ def test_settings_has_safe_demo_defaults() -> None:
     assert settings.instrument == "BTC-USDT-SWAP"
     assert settings.mode == "demo"
     assert settings.semantica_path == Path("./data/semantica/")
+
+
+def test_settings_rejects_non_https_or_non_feishu_webhook() -> None:
+    """Webhook 只能由配置注入飞书官方 HTTPS 地址，阻止动态 SSRF 目标。"""
+    with pytest.raises(ValidationError, match="飞书官方固定 HTTPS webhook URL"):
+        Settings(feishu_webhook_url="http://127.0.0.1/internal")
