@@ -1,0 +1,168 @@
+"""不依赖 Semantica 类型的证据领域模型。"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Literal
+
+type JsonScalar = str | int | float | bool | None
+type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
+type JsonObject = Mapping[str, JsonValue]
+type Instrument = Literal["BTC-USDT-SWAP"]
+
+
+class EvidenceKind(StrEnum):
+    """WhySignal 当前写入 Semantica 的三类决策价值对象。"""
+
+    OBSERVATION = "Observation"
+    DERIVED_FEATURE = "DerivedFeature"
+    AGENT_DECISION = "AgentDecision"
+
+
+class EvidenceRelationType(StrEnum):
+    """EvidencePort 暴露的稳定 PROV-O 关系名称。"""
+
+    WAS_DERIVED_FROM = "wasDerivedFrom"
+    USED = "used"
+    WAS_GENERATED_BY = "wasGeneratedBy"
+    WAS_ATTRIBUTED_TO = "wasAttributedTo"
+
+
+class ExportFormat(StrEnum):
+    """当前可迁移证据包的格式。"""
+
+    JSON = "json"
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceObservation:
+    """一次具备决策价值的原始市场观察。"""
+
+    external_id: str
+    observed_at: datetime
+    source: str
+    content_hash: str
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        _validate_evidence_fields(
+            self.external_id,
+            self.observed_at,
+            self.content_hash,
+            self.instrument,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceFeature:
+    """由确定性公式生成的版本化指标。"""
+
+    external_id: str
+    calculated_at: datetime
+    feature_type: str
+    content_hash: str
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        _validate_evidence_fields(
+            self.external_id,
+            self.calculated_at,
+            self.content_hash,
+            self.instrument,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceDecision:
+    """Agent 基于已有证据作出的可审计决定。"""
+
+    external_id: str
+    decided_at: datetime
+    outcome: str
+    reasoning: str
+    content_hash: str
+    confidence: float = 0.5
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        _validate_evidence_fields(
+            self.external_id,
+            self.decided_at,
+            self.content_hash,
+            self.instrument,
+        )
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("confidence 必须位于 0 到 1 之间")
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRef:
+    """业务层可长期保存且与 Semantica 实现无关的证据引用。"""
+
+    entity_id: str
+    kind: EvidenceKind
+    occurred_at: datetime
+    content_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRelation:
+    """两个稳定证据 ID 之间的 PROV-O 关系。"""
+
+    relation_type: EvidenceRelationType
+    subject_id: str
+    object_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceLineage:
+    """从根证据向上游追溯得到的业务无关依据链。"""
+
+    root_ref: EvidenceRef
+    refs: tuple[EvidenceRef, ...]
+    relations: tuple[EvidenceRelation, ...]
+
+    def related_ids(self, relation_type: EvidenceRelationType) -> tuple[str, ...]:
+        """返回根证据在指定关系下直接引用的实体 ID。"""
+        return tuple(
+            relation.object_id
+            for relation in self.relations
+            if relation.subject_id == self.root_ref.entity_id
+            and relation.relation_type is relation_type
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityResult:
+    """证据行、全局哈希链和决策状态的一致性检查结果。"""
+
+    ref: EvidenceRef
+    valid: bool
+    checked_entries: int
+    failures: tuple[str, ...] = ()
+
+
+def _validate_evidence_fields(
+    external_id: str,
+    occurred_at: datetime,
+    content_hash: str,
+    instrument: str,
+) -> None:
+    """收紧持久化 ID、UTC 时间与 SHA-256 哈希的共同边界。"""
+    if not external_id.strip():
+        raise ValueError("external_id 不能为空")
+    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
+        raise ValueError("证据时间必须包含 UTC 时区")
+    if occurred_at.utcoffset() != UTC.utcoffset(occurred_at):
+        raise ValueError("证据时间必须使用 UTC")
+    if instrument != "BTC-USDT-SWAP":
+        raise ValueError("WhySignal v0.1 只支持 BTC-USDT-SWAP")
+    invalid_hash_character = any(
+        character not in "0123456789abcdef" for character in content_hash
+    )
+    if len(content_hash) != 64 or invalid_hash_character:
+        raise ValueError("content_hash 必须是小写 SHA-256 十六进制字符串")
