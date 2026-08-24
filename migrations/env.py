@@ -11,15 +11,15 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import whysignal.persistence.models  # noqa: F401 载入全部声明式映射
 from whysignal.persistence.base import Base
+from whysignal.persistence.migration import resolve_database_url
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# 集成环境只通过显式变量覆盖目标库，避免把凭证写进仓库。
-test_database_url = os.getenv("WHYSIGNAL_TEST_DATABASE_URL")
-if test_database_url is not None:
-    config.set_main_option("sqlalchemy.url", test_database_url.replace("%", "%%"))
+# 测试覆盖、正式环境与 ini 默认值按固定优先级解析，凭证不写入仓库。
+database_url = resolve_database_url(os.environ, config.get_main_option("sqlalchemy.url"))
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

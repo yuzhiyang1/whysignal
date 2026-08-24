@@ -1,13 +1,114 @@
 """基于 PostgreSQL 冲突处理的幂等仓储。"""
 
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from hashlib import sha256
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from whysignal.persistence.models import NotificationAttemptRecord, SignalRecord
+from whysignal.evidence.models import JsonValue
+from whysignal.persistence.models import (
+    MarketObservationRecord,
+    NotificationAttemptRecord,
+    SignalRecord,
+    UserFeedbackRecord,
+)
 from whysignal.signals.models import SignalCandidate, SignalStatus, SuccessfulNotification
+
+
+class MarketObservationRepository:
+    """按公共行情来源及观察窗口幂等保存市场观察。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(
+        self,
+        *,
+        source: str,
+        instrument: str,
+        observed_at: datetime,
+        kind: str,
+        numeric_value: float | None = None,
+        unit: str | None = None,
+        snapshot: Mapping[str, JsonValue] | None = None,
+    ) -> MarketObservationRecord:
+        """原子写入行情，业务唯一键冲突时返回数据库原记录。"""
+        _require_supported_instrument(instrument)
+        _require_utc(observed_at, "observed_at")
+        statement = (
+            insert(MarketObservationRecord)
+            .values(
+                source=source,
+                instrument=instrument,
+                observed_at=observed_at,
+                kind=kind,
+                numeric_value=numeric_value,
+                unit=unit,
+                snapshot=dict(snapshot or {}),
+            )
+            .on_conflict_do_nothing()
+            .returning(MarketObservationRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+
+        existing = await self._session.scalar(
+            select(MarketObservationRecord).where(
+                MarketObservationRecord.source == source,
+                MarketObservationRecord.instrument == instrument,
+                MarketObservationRecord.observed_at == observed_at,
+                MarketObservationRecord.kind == kind,
+            )
+        )
+        if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
+            raise RuntimeError("行情幂等冲突后未找到原记录")
+        return existing
+
+
+class UserFeedbackRepository:
+    """按信号和反馈类型幂等保存用户反馈。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(
+        self,
+        *,
+        signal_id: UUID,
+        feedback_type: str,
+        comment: str | None = None,
+        snapshot: Mapping[str, JsonValue] | None = None,
+    ) -> UserFeedbackRecord:
+        """原子写入反馈，业务唯一键冲突时返回数据库原记录。"""
+        statement = (
+            insert(UserFeedbackRecord)
+            .values(
+                signal_id=signal_id,
+                feedback_type=feedback_type,
+                comment=comment,
+                snapshot=dict(snapshot or {}),
+            )
+            .on_conflict_do_nothing()
+            .returning(UserFeedbackRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+
+        existing = await self._session.scalar(
+            select(UserFeedbackRecord).where(
+                UserFeedbackRecord.signal_id == signal_id,
+                UserFeedbackRecord.feedback_type == feedback_type,
+            )
+        )
+        if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
+            raise RuntimeError("反馈幂等冲突后未找到原记录")
+        return existing
 
 
 class SignalRepository:
@@ -56,6 +157,46 @@ class NotificationRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def record_failure(
+        self,
+        *,
+        signal_id: UUID,
+        channel: str,
+        idempotency_key: str,
+        error_message: str,
+        response_snapshot: Mapping[str, JsonValue] | None = None,
+    ) -> NotificationAttemptRecord:
+        """保存一次失败尝试；不同幂等键允许形成独立审计记录。"""
+        if not idempotency_key.strip():
+            raise ValueError("idempotency_key 不能为空")
+        if not error_message.strip():
+            raise ValueError("error_message 不能为空")
+        statement = (
+            insert(NotificationAttemptRecord)
+            .values(
+                signal_id=signal_id,
+                channel=channel,
+                status="FAILED",
+                idempotency_key=idempotency_key,
+                error_message=error_message,
+                response_snapshot=dict(response_snapshot or {}),
+            )
+            .on_conflict_do_nothing()
+            .returning(NotificationAttemptRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+
+        existing = await self._session.scalar(
+            select(NotificationAttemptRecord).where(
+                NotificationAttemptRecord.idempotency_key == idempotency_key
+            )
+        )
+        if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
+            raise RuntimeError("失败通知幂等冲突后未找到原记录")
+        return existing
 
     async def record_success(
         self, notification: SuccessfulNotification
@@ -108,3 +249,15 @@ def _notification_idempotency_key(notification: SuccessfulNotification) -> str:
     """从信号、渠道和成功结果生成稳定幂等键。"""
     raw_key = f"{notification.signal_id}|{notification.channel}|SUCCEEDED"
     return sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _require_supported_instrument(instrument: str) -> None:
+    """禁止仓储越过 v0.1 的唯一标的边界。"""
+    if instrument != "BTC-USDT-SWAP":
+        raise ValueError("WhySignal v0.1 只支持 BTC-USDT-SWAP")
+
+
+def _require_utc(value: datetime, field_name: str) -> None:
+    """拒绝无时区或非 UTC 的持久化时间。"""
+    if value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
+        raise ValueError(f"{field_name} 必须使用 UTC")
