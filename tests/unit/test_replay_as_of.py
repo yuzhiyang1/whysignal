@@ -14,8 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from whysignal.evidence.models import EvidenceKind, EvidenceRef, EvidenceRelationType
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
-from whysignal.persistence.models import SignalOutcomeRecord, SignalRecord
-from whysignal.replay.models import ReplayRequest
+from whysignal.persistence.models import (
+    PostDecisionEvidenceOutboxRecord,
+    SignalOutcomeRecord,
+    SignalRecord,
+)
+from whysignal.replay.models import ReplayRequest, ReplaySnapshot
 from whysignal.replay.service import run_replay, summarize_candidate_attempts
 
 _DEMO_PATH = Path("data/demo/btc_short_crowding.json")
@@ -31,6 +35,41 @@ def test_candidate_attempt_statistics_count_repeated_idempotency_keys() -> None:
     assert stats.attempt_count == 3
     assert stats.unique_accepted_count == 2
     assert stats.duplicate_count == 1
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("price", "NaN"),
+        ("volume_24h", "Infinity"),
+        ("open_interest", "-Infinity"),
+        ("price", "0"),
+        ("volume_24h", "-1"),
+        ("open_interest", "0"),
+        ("funding_rate", "NaN"),
+    ],
+)
+def test_replay_boundary_rejects_non_finite_or_non_positive_market_values(
+    field_name: str,
+    value: str,
+) -> None:
+    """回放入口与 live 一致拒绝非法数值，但 funding 仍允许有限零或负值。"""
+    payload: dict[str, object] = {
+        "collection_slot_at": datetime(2026, 8, 1, tzinfo=UTC),
+        "observed_at": datetime(2026, 8, 1, tzinfo=UTC),
+        "price": "100",
+        "volume_24h": "1000",
+        "open_interest": "300",
+        "funding_rate": "-0.0001",
+    }
+    payload[field_name] = value
+
+    with pytest.raises(ValueError, match="finite|有限|正数"):
+        ReplaySnapshot.model_validate(payload)
+
+    for funding_rate in ("0", "-0.0001"):
+        valid_payload = {**payload, field_name: "100", "funding_rate": funding_rate}
+        ReplaySnapshot.model_validate(valid_payload)
 
 
 @pytest_asyncio.fixture
@@ -121,12 +160,12 @@ async def test_suppress_count_comes_from_real_investigation_decision(
 
 
 @pytest.mark.asyncio
-async def test_semantica_outcome_failure_does_not_publish_postgresql_success(
+async def test_semantica_outcome_failure_keeps_pg_fact_pending_until_recovery(
     replay_database_url: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Semantica 写入失败时 PG 保持 NOTIFIED，幂等重试再完成双存储。"""
+    """Semantica 写入失败时 PG 事实不丢，但完成状态必须等待幂等恢复。"""
     request = ReplayRequest(
         dataset_path=_DEMO_PATH,
         database_url=replay_database_url,
@@ -142,10 +181,16 @@ async def test_semantica_outcome_failure_does_not_publish_postgresql_success(
         raise RuntimeError("injected Semantica outcome failure")
 
     monkeypatch.setattr(SemanticaAdapter, "record_outcome", _fail_outcome)
-    with pytest.raises(RuntimeError, match="injected Semantica outcome failure"):
+    with pytest.raises(RuntimeError, match="PENDING"):
         await run_replay(request)
 
-    assert await _count_outcomes(replay_database_url) == 0
+    pending_count, pending_status, pending_outbox = await _read_outcome_state(
+        replay_database_url
+    )
+    assert pending_count == 1
+    assert pending_status == "NOTIFIED"
+    assert pending_outbox.status == "PENDING"
+    assert pending_outbox.evidence_ref is None
     assert _count_semantica_outcomes(request.semantica_provenance_path) == 0
 
     monkeypatch.setattr(SemanticaAdapter, "record_outcome", original)
@@ -198,7 +243,8 @@ async def test_outcome_is_embargoed_until_evaluation_due_at(
     assert outcome.max_abs_move_pct == Decimal("1.4925")
     assert await _count_outcomes(replay_database_url) == 1
     record = await _read_outcome(replay_database_url)
-    outcome_ref = _evidence_ref(record.snapshot["outcome_evidence_ref"])
+    _, _, recorded_outbox = await _read_outcome_state(replay_database_url)
+    outcome_ref = _evidence_ref(recorded_outbox.evidence_ref)
     restarted = SemanticaAdapter(
         common["semantica_provenance_path"],
         common["semantica_state_path"],
@@ -256,6 +302,27 @@ async def _read_outcome(database_url: str) -> SignalOutcomeRecord:
             record = await session.scalar(select(SignalOutcomeRecord))
         assert record is not None
         return record
+    finally:
+        await engine.dispose()
+
+
+async def _read_outcome_state(
+    database_url: str,
+) -> tuple[int, str | None, PostDecisionEvidenceOutboxRecord]:
+    """读取 PG-first Outcome、信号状态及其唯一证据 outbox。"""
+    engine = create_async_engine(database_url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            count = await session.scalar(select(func.count()).select_from(SignalOutcomeRecord))
+            status = await session.scalar(select(SignalRecord.status))
+            outbox = await session.scalar(
+                select(PostDecisionEvidenceOutboxRecord).where(
+                    PostDecisionEvidenceOutboxRecord.aggregate_kind == "OUTCOME"
+                )
+            )
+        assert outbox is not None
+        return count or 0, status, outbox
     finally:
         await engine.dispose()
 

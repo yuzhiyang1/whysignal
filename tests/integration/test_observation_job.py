@@ -1,6 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -12,14 +13,29 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from whysignal.agent.fake_provider import FakeInvestigationProvider
+from whysignal.evidence.models import EvidenceKind, EvidenceRef
+from whysignal.evidence.post_decision import PostDecisionEvidenceService
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.features.engine import FeatureEngine
 from whysignal.features.models import FeatureWindow
-from whysignal.market.collector import MarketCollector
+from whysignal.market.collector import MarketCollectionFailed, MarketCollector
 from whysignal.market.models import MarketDataError, MarketSnapshot
 from whysignal.notifications.models import NotificationReceipt, SignalNotificationCard
 from whysignal.notifications.service import NotificationService
-from whysignal.persistence.models import NotificationAttemptRecord, SignalRecord
+from whysignal.persistence.models import (
+    EvidenceRefRecord,
+    InvestigationAttemptRecord,
+    MarketObservationRecord,
+    NotificationAttemptRecord,
+    PostDecisionEvidenceOutboxRecord,
+    SignalOutcomeRecord,
+    SignalRecord,
+)
+from whysignal.persistence.repositories import (
+    MarketObservationIdempotencyConflict,
+    MarketObservationRepository,
+)
+from whysignal.replay.service import EvaluationService
 from whysignal.rules.models import ShortCrowdingConfig
 from whysignal.rules.short_crowding import ShortCrowdingRule
 from whysignal.signals.models import SignalStatus
@@ -117,6 +133,407 @@ async def test_same_as_of_twice_creates_one_signal_and_one_successful_notificati
     assert signal_count == 1
     assert success_count == 1
     assert webhook.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_live_job_separates_closed_slot_from_atomic_snapshot_cutoff(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """端点毫秒抖动晚于计划槽时仍成窗，但 snapshot cutoff 之后的数据不可见。"""
+    first_slot = datetime(2026, 8, 24, 12, 10, tzinfo=UTC)
+    scheduled_slot = first_slot + timedelta(minutes=5)
+    first = _jittered_snapshot(first_slot, price="100", oi="300")
+    latest = _jittered_snapshot(scheduled_slot, price="100.5", oi="310")
+    writer = TransactionalMarketObservationWriter(session_factory)
+    await MarketCollector(
+        StaticMarketDataPort(first),
+        writer,
+        clock=lambda: first_slot + timedelta(seconds=1),
+    ).collect(first_slot)
+
+    # 该行位于同一 scheduled slot，却晚于本次四组件最大 observed_at。
+    # 若实现错误地使用 wall clock 放宽可见性，就会形成重复 PRICE 并失败关闭。
+    async with session_factory() as session, session.begin():
+        await MarketObservationRepository(session).get_or_create(
+            source="FUTURE_TEST_SOURCE",
+            instrument="BTC-USDT-SWAP",
+            observed_at=scheduled_slot + timedelta(milliseconds=500),
+            collection_slot_at=scheduled_slot,
+            kind="PRICE",
+            numeric_value=Decimal("999999"),
+            unit="USDT",
+            snapshot={"purpose": "cutoff mutation probe"},
+        )
+
+    evidence = SemanticaAdapter(
+        tmp_path / "cutoff-provenance.db",
+        tmp_path / "cutoff-agent-state",
+    )
+    job = ObservationJob(
+        session_factory=session_factory,
+        collector=MarketCollector(
+            StaticMarketDataPort(latest),
+            writer,
+            clock=lambda: scheduled_slot + timedelta(seconds=1),
+        ),
+        feature_engine=FeatureEngine(),
+        rule_config=_rule_config(),
+        investigation_service=SignalInvestigationService(
+            session_factory,
+            evidence,
+            FakeInvestigationProvider(),
+        ),
+        notification_service=NotificationService(
+            session_factory,
+            None,
+            web_base_url="https://whysignal.example",
+        ),
+    )
+
+    result = await job.run(scheduled_slot)
+
+    assert result.status == "COMPLETED"
+    assert result.stage == "completed"
+    assert result.signal_id is not None
+
+
+@pytest.mark.asyncio
+async def test_live_job_keeps_closed_slot_when_data_cutoff_precedes_schedule(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """上游事件时间略早于计划槽时，槽位仍闭合且只能按事件 cutoff 过滤数据。"""
+    first_slot = datetime(2026, 8, 24, 12, 20, tzinfo=UTC)
+    scheduled_slot = first_slot + timedelta(minutes=5)
+    writer = TransactionalMarketObservationWriter(session_factory)
+    await MarketCollector(
+        StaticMarketDataPort(_early_snapshot(first_slot, price="100", oi="300")),
+        writer,
+        clock=lambda: first_slot,
+    ).collect(first_slot)
+    evidence = SemanticaAdapter(
+        tmp_path / "early-cutoff-provenance.db",
+        tmp_path / "early-cutoff-state",
+    )
+    job = ObservationJob(
+        session_factory=session_factory,
+        collector=MarketCollector(
+            StaticMarketDataPort(_early_snapshot(scheduled_slot, price="100.5", oi="310")),
+            writer,
+            clock=lambda: scheduled_slot,
+        ),
+        feature_engine=FeatureEngine(),
+        rule_config=_rule_config(),
+        investigation_service=SignalInvestigationService(
+            session_factory,
+            evidence,
+            FakeInvestigationProvider(),
+        ),
+        notification_service=NotificationService(
+            session_factory,
+            None,
+            web_base_url="https://whysignal.example",
+        ),
+    )
+
+    result = await job.run(scheduled_slot)
+
+    assert result.status == "COMPLETED"
+    assert result.signal_id is not None
+
+
+@pytest.mark.asyncio
+async def test_live_job_recovers_due_evaluation_without_replay_dataset(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """真实采集产生的 NOTIFIED 信号应在到期轮次从 PG 推进为 EVALUATED。"""
+    first_slot = datetime(2026, 8, 24, 17, 0, tzinfo=UTC)
+    candidate_slot = first_slot + timedelta(minutes=5)
+    due_slot = candidate_slot + timedelta(minutes=25)
+    writer = TransactionalMarketObservationWriter(session_factory)
+    await MarketCollector(
+        StaticMarketDataPort(_snapshot(first_slot, price="100", oi="300")),
+        writer,
+        clock=lambda: first_slot,
+    ).collect(first_slot)
+    evidence = SemanticaAdapter(
+        tmp_path / "live-evaluation-provenance.db",
+        tmp_path / "live-evaluation-state",
+    )
+    investigation = SignalInvestigationService(
+        session_factory,
+        evidence,
+        FakeInvestigationProvider(),
+    )
+    notification = NotificationService(
+        session_factory,
+        None,
+        web_base_url="https://whysignal.example",
+    )
+    post_decision = PostDecisionEvidenceService(session_factory, evidence)
+    evaluation = EvaluationService(session_factory, evidence, post_decision)
+    candidate_job = ObservationJob(
+        session_factory=session_factory,
+        collector=MarketCollector(
+            StaticMarketDataPort(_snapshot(candidate_slot, price="100.5", oi="310")),
+            writer,
+            clock=lambda: candidate_slot,
+        ),
+        feature_engine=FeatureEngine(),
+        rule_config=_rule_config(),
+        investigation_service=investigation,
+        notification_service=notification,
+        evaluation_service=evaluation,
+        post_decision_service=post_decision,
+    )
+    candidate_result = await candidate_job.run(candidate_slot)
+    assert candidate_result.signal_id is not None
+
+    for offset, price in ((10, "100"), (15, "99"), (20, "98"), (25, "97")):
+        slot = first_slot + timedelta(minutes=offset)
+        await MarketCollector(
+            StaticMarketDataPort(_snapshot(slot, price=price, oi="310")),
+            writer,
+            clock=lambda slot=slot: slot,
+        ).collect(slot)
+    # 到期窗口之外的价格即使已写入，也不得绑定到本次 Outcome。
+    future_slot = due_slot + timedelta(minutes=5)
+    await MarketCollector(
+        StaticMarketDataPort(_snapshot(future_slot, price="999", oi="310")),
+        writer,
+        clock=lambda: future_slot,
+    ).collect(future_slot)
+    # 先落到期槽，随后直接从真实 PG 篡改 Candidate binding 做 mutation 验证。
+    await MarketCollector(
+        StaticMarketDataPort(_snapshot(due_slot, price="96", oi="310")),
+        writer,
+        clock=lambda: due_slot,
+    ).collect(due_slot)
+    async with session_factory() as session:
+        attempt = await session.scalar(
+            select(InvestigationAttemptRecord).where(
+                InvestigationAttemptRecord.signal_id == candidate_result.signal_id
+            )
+        )
+    assert attempt is not None
+    original_plan = deepcopy(attempt.evidence_plan)
+    for field_name, invalid_value in (
+        ("instrument", "ETH-USDT-SWAP"),
+        ("window_end", due_slot.isoformat()),
+    ):
+        async with session_factory() as session, session.begin():
+            persisted_attempt = await session.get(InvestigationAttemptRecord, attempt.id)
+            assert persisted_attempt is not None
+            persisted_attempt.evidence_plan = _mutated_candidate_plan(
+                original_plan,
+                field_name,
+                invalid_value,
+            )
+        with pytest.raises(RuntimeError, match="EVALUATION_CANDIDATE_BINDING_INVALID"):
+            await evaluation.evaluate(
+                signal_id=candidate_result.signal_id,
+                evaluation_as_of=due_slot,
+            )
+        async with session_factory() as session:
+            outcome_count = await session.scalar(
+                select(func.count()).select_from(SignalOutcomeRecord)
+            )
+        assert outcome_count == 0
+    async with session_factory() as session, session.begin():
+        persisted_attempt = await session.get(InvestigationAttemptRecord, attempt.id)
+        assert persisted_attempt is not None
+        persisted_attempt.evidence_plan = original_plan
+    due_job = ObservationJob(
+        session_factory=session_factory,
+        collector=MarketCollector(
+            StaticMarketDataPort(_snapshot(due_slot, price="96", oi="310")),
+            writer,
+            clock=lambda: due_slot,
+        ),
+        feature_engine=FeatureEngine(),
+        rule_config=_rule_config(),
+        investigation_service=investigation,
+        notification_service=notification,
+        evaluation_service=evaluation,
+        post_decision_service=post_decision,
+    )
+
+    due_result = await due_job.run(due_slot)
+
+    async with session_factory() as session:
+        signal = await session.get(SignalRecord, candidate_result.signal_id)
+        outcome = await session.scalar(
+            select(SignalOutcomeRecord).where(
+                SignalOutcomeRecord.signal_id == candidate_result.signal_id
+            )
+        )
+        outbox = await session.scalar(
+            select(PostDecisionEvidenceOutboxRecord).where(
+                PostDecisionEvidenceOutboxRecord.aggregate_kind == "OUTCOME"
+            )
+        )
+        outcome_ref = await session.scalar(
+            select(EvidenceRefRecord).where(
+                EvidenceRefRecord.signal_id == candidate_result.signal_id,
+                EvidenceRefRecord.evidence_kind == EvidenceKind.OUTCOME.value,
+            )
+        )
+    assert due_result.status == "COMPLETED"
+    assert signal is not None and signal.status == SignalStatus.EVALUATED
+    assert outcome is not None and outcome.evaluation_window_end == due_slot
+    assert outcome.snapshot["snapshot_slots"][-1] == due_slot.isoformat()
+    assert future_slot.isoformat() not in outcome.snapshot["snapshot_slots"]
+    assert outbox is not None and outbox.status == "RECORDED"
+    assert outcome_ref is not None and evidence.verify_integrity(
+        EvidenceRef(
+            entity_id=outcome_ref.entity_id,
+            kind=EvidenceKind(outcome_ref.evidence_kind),
+            occurred_at=outcome_ref.occurred_at,
+            content_hash=outcome_ref.content_hash,
+        )
+    ).valid
+
+
+def _jittered_snapshot(slot: datetime, *, price: str, oi: str) -> MarketSnapshot:
+    """生成四个组件均晚于计划槽、且各自毫秒时间不同的完整快照。"""
+    return MarketSnapshot(
+        instrument="BTC-USDT-SWAP",
+        price=Decimal(price),
+        volume_24h=Decimal("1000"),
+        open_interest=Decimal(oi),
+        funding_rate=Decimal("-0.0001"),
+        price_observed_at=slot + timedelta(milliseconds=1),
+        volume_observed_at=slot + timedelta(milliseconds=2),
+        open_interest_observed_at=slot + timedelta(milliseconds=3),
+        funding_observed_at=slot + timedelta(milliseconds=4),
+        collection_slot_at=slot,
+    )
+
+
+@pytest.mark.parametrize("failed_insert", [1, 2, 3, 4])
+@pytest.mark.asyncio
+async def test_atomic_snapshot_rolls_back_every_partial_insert_and_records_gap(
+    session_factory: async_sessionmaker[AsyncSession],
+    failed_insert: int,
+) -> None:
+    """任一组件写入后故障都必须回滚为零，并用独立事务留下一个 gap。"""
+    slot = datetime(2026, 8, 24, 12, 20, tzinfo=UTC)
+
+    def fail_after_insert(index: int, phase: str) -> None:
+        """在参数指定的组件 insert 后制造持久化故障。"""
+        if phase == "AFTER_INSERT" and index == failed_insert:
+            raise OSError(f"injected insert failure {index}")
+
+    writer = TransactionalMarketObservationWriter(
+        session_factory,
+        fault_injector=fail_after_insert,
+    )
+    collector = MarketCollector(
+        StaticMarketDataPort(_snapshot(slot, price="100", oi="300")),
+        writer,
+        clock=lambda: slot,
+    )
+
+    with pytest.raises(MarketCollectionFailed, match="PERSISTENCE_ERROR"):
+        await collector.collect(slot)
+
+    async with session_factory() as session:
+        kinds = tuple(
+            await session.scalars(
+                select(MarketObservationRecord.kind).order_by(MarketObservationRecord.kind)
+            )
+        )
+    assert kinds == ("COLLECTION_GAP",)
+
+
+@pytest.mark.asyncio
+async def test_atomic_snapshot_commit_failure_rolls_back_four_rows_before_gap(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """真实 PG deferred constraint 在 commit 失败时也不得留下部分 snapshot。"""
+    slot = datetime(2026, 8, 24, 12, 25, tzinfo=UTC)
+    async with session_factory() as session, session.begin():
+        await session.execute(
+            text("CREATE TABLE test_allowed_market_values (value numeric PRIMARY KEY)")
+        )
+        await session.execute(
+            text(
+                "INSERT INTO test_allowed_market_values(value) VALUES (100), (1000), (300)"
+            )
+        )
+        await session.execute(
+            text(
+                "ALTER TABLE market_observations ADD CONSTRAINT "
+                "test_market_value_commit_failure FOREIGN KEY (numeric_value) "
+                "REFERENCES test_allowed_market_values(value) "
+                "DEFERRABLE INITIALLY DEFERRED"
+            )
+        )
+    try:
+        collector = MarketCollector(
+            StaticMarketDataPort(_snapshot(slot, price="100", oi="300")),
+            TransactionalMarketObservationWriter(session_factory),
+            clock=lambda: slot,
+        )
+
+        with pytest.raises(MarketCollectionFailed, match="PERSISTENCE_ERROR"):
+            await collector.collect(slot)
+
+        async with session_factory() as session:
+            kinds = tuple(await session.scalars(select(MarketObservationRecord.kind)))
+        assert kinds == ("COLLECTION_GAP",)
+    finally:
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                text(
+                    "ALTER TABLE market_observations DROP CONSTRAINT "
+                    "IF EXISTS test_market_value_commit_failure"
+                )
+            )
+            await session.execute(text("DROP TABLE IF EXISTS test_allowed_market_values"))
+
+
+@pytest.mark.asyncio
+async def test_atomic_snapshot_retry_and_concurrent_conflict_converge_to_four_rows(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """相同重试只保留四行；并发不同内容只能有一个完整胜者。"""
+    first_slot = datetime(2026, 8, 24, 12, 30, tzinfo=UTC)
+    writer = TransactionalMarketObservationWriter(session_factory)
+    snapshot = _snapshot(first_slot, price="100", oi="300")
+
+    await asyncio.gather(writer.write_snapshot(snapshot), writer.write_snapshot(snapshot))
+    await writer.write_snapshot(snapshot)
+
+    second_slot = first_slot + timedelta(minutes=5)
+    competing_results = await asyncio.gather(
+        writer.write_snapshot(_snapshot(second_slot, price="101", oi="310")),
+        writer.write_snapshot(_snapshot(second_slot, price="102", oi="320")),
+        return_exceptions=True,
+    )
+
+    async with session_factory() as session:
+        counts = tuple(
+            await session.execute(
+                select(
+                    MarketObservationRecord.collection_slot_at,
+                    func.count(MarketObservationRecord.id),
+                )
+                .where(MarketObservationRecord.kind != "COLLECTION_GAP")
+                .group_by(MarketObservationRecord.collection_slot_at)
+                .order_by(MarketObservationRecord.collection_slot_at)
+            )
+        )
+    assert [count for _, count in counts] == [4, 4]
+    assert (
+        sum(
+            isinstance(item, MarketObservationIdempotencyConflict)
+            for item in competing_results
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio
@@ -258,6 +675,45 @@ def _snapshot(slot: datetime, *, price: str, oi: str) -> MarketSnapshot:
         funding_observed_at=slot,
         collection_slot_at=slot,
     )
+
+
+def _early_snapshot(slot: datetime, *, price: str, oi: str) -> MarketSnapshot:
+    """构造四组件均早于 scheduled slot、但在毫秒级偏差内的完整快照。"""
+    return MarketSnapshot(
+        instrument="BTC-USDT-SWAP",
+        price=Decimal(price),
+        volume_24h=Decimal("1000"),
+        open_interest=Decimal(oi),
+        funding_rate=Decimal("-0.0001"),
+        price_observed_at=slot - timedelta(milliseconds=4),
+        volume_observed_at=slot - timedelta(milliseconds=3),
+        open_interest_observed_at=slot - timedelta(milliseconds=2),
+        funding_observed_at=slot - timedelta(milliseconds=1),
+        collection_slot_at=slot,
+    )
+
+
+def _mutated_candidate_plan(
+    original: dict[str, object],
+    field_name: str,
+    invalid_value: str,
+) -> dict[str, object]:
+    """复制 evidence plan，并只篡改唯一 Candidate 的一个绑定字段。"""
+    mutated = deepcopy(original)
+    entries = mutated.get("entries")
+    assert isinstance(entries, list)
+    candidates = [
+        item for item in entries if isinstance(item, dict) and item.get("kind") == "SignalCandidate"
+    ]
+    assert len(candidates) == 1
+    domain = candidates[0].get("domain")
+    assert isinstance(domain, dict)
+    metadata = domain.get("metadata")
+    assert isinstance(metadata, dict)
+    candidate = metadata.get("candidate")
+    assert isinstance(candidate, dict)
+    candidate[field_name] = invalid_value
+    return mutated
 
 
 def _rule_config() -> ShortCrowdingConfig:

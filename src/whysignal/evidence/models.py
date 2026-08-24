@@ -23,6 +23,7 @@ class EvidenceKind(StrEnum):
     SIGNAL_CANDIDATE = "SignalCandidate"
     AGENT_DECISION = "AgentDecision"
     OUTCOME = "Outcome"
+    USER_FEEDBACK = "UserFeedback"
 
 
 class EvidenceRelationType(StrEnum):
@@ -187,6 +188,36 @@ class EvidenceOutcome:
             raise ValueError("Outcome 百分比必须是有限 Decimal")
         if self.max_abs_move_pct < 0:
             raise ValueError("Outcome max_abs_move_pct 不能为负数")
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceUserFeedback:
+    """用户在决策之后提交、且必须挂接到 AgentDecision 的反馈事实。"""
+
+    external_id: str
+    feedback_id: str
+    signal_id: str
+    submitted_at: datetime
+    feedback_type: Literal["VALUABLE", "NOISE", "EXPLANATION_ERROR"]
+    comment: str | None
+    content_hash: str
+    metadata: JsonObject = field(default_factory=dict)
+    instrument: Instrument = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        """校验反馈身份、类型与可选评论，拒绝空白或伪造业务值。"""
+        _validate_evidence_fields(
+            self.external_id,
+            self.submitted_at,
+            self.content_hash,
+            self.instrument,
+        )
+        if not self.feedback_id.strip() or not self.signal_id.strip():
+            raise ValueError("UserFeedback signal_id 和 feedback_id 不能为空")
+        if self.feedback_type not in {"VALUABLE", "NOISE", "EXPLANATION_ERROR"}:
+            raise ValueError("UserFeedback feedback_type 无效")
+        if self.comment is not None and not self.comment.strip():
+            raise ValueError("UserFeedback comment 不能为空白")
 
 
 @dataclass(frozen=True, slots=True)

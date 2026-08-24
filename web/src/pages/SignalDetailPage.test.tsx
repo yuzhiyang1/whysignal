@@ -10,6 +10,8 @@ const signalId = 'fd4d8158-a686-4be6-89e6-e8511133cd3b'
 const observationRef = `whysignal:observation:${'1'.repeat(64)}`
 const featureRef = `whysignal:derivedfeature:${'2'.repeat(64)}`
 const decisionRef = `whysignal:agentdecision:${'3'.repeat(64)}`
+const outcomeRef = `whysignal:outcome:${'4'.repeat(64)}`
+const feedbackRef = `whysignal:userfeedback:${'5'.repeat(64)}`
 
 function response(body: object, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -111,11 +113,33 @@ describe('SignalDetailPage', () => {
               rule_version: null,
               agent_decision: null,
             },
+            {
+              entity_id: outcomeRef,
+              kind: 'Outcome',
+              occurred_at: '2026-08-24T10:25:00Z',
+              content_hash: 'd'.repeat(64),
+              source: 'whysignal:signal-outcome',
+              formula_version: null,
+              rule_version: 'short_crowding.v1',
+              agent_decision: null,
+              metadata: { direction: 'DOWN', realized_return_pct: '-1.4925' },
+            },
+            {
+              entity_id: feedbackRef,
+              kind: 'UserFeedback',
+              occurred_at: '2026-08-24T10:26:00Z',
+              content_hash: 'e'.repeat(64),
+              source: 'whysignal:user-feedback',
+              formula_version: null,
+              rule_version: 'short_crowding.v1',
+              agent_decision: null,
+              metadata: { feedback_type: 'VALUABLE', comment: '证据链清晰' },
+            },
           ],
           relations: [
             { relation_type: 'used', subject_id: decisionRef, object_id: observationRef },
           ],
-          integrity: { valid: true, checked_entries: 3 },
+          integrity: { valid: true, checked_entries: 5 },
         })
       }
       throw new Error(`unexpected request: ${url}`)
@@ -142,8 +166,12 @@ describe('SignalDetailPage', () => {
     expect(entries[2]).toHaveTextContent('来源：whysignal:agent-decision')
     expect(entries[2]).toHaveTextContent('规则版本：short_crowding.v1')
     expect(entries[2]).toHaveTextContent('Agent decision：INCONCLUSIVE')
+    expect(entries[3]).toHaveTextContent('类型：事后结果')
+    expect(entries[3]).toHaveTextContent('实际方向：DOWN · 收益变动：-1.4925%')
+    expect(entries[4]).toHaveTextContent('类型：用户反馈')
+    expect(entries[4]).toHaveTextContent('反馈：VALUABLE · 证据链清晰')
     expect(timeline).not.toHaveTextContent('API 未公开')
-    expect(timeline).toHaveTextContent('完整性校验通过 · 3 条')
+    expect(timeline).toHaveTextContent('完整性校验通过 · 5 条')
 
     await user.click(screen.getByRole('button', { name: '收起证据时间线' }))
     expect(screen.queryByLabelText('证据时间线')).not.toBeInTheDocument()

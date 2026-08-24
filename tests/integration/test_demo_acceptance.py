@@ -1,10 +1,11 @@
+import asyncio
 import json
 import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -15,9 +16,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from whysignal.api.dependencies import AppDependencies
 from whysignal.config import Settings
+from whysignal.evidence.post_decision import PostDecisionEvidenceService
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.main import create_app
-from whysignal.persistence.models import SignalRecord, UserFeedbackRecord
+from whysignal.persistence.models import (
+    PostDecisionEvidenceOutboxRecord,
+    SignalRecord,
+    UserFeedbackRecord,
+)
 
 _CURSOR_SECRET = "acceptance-only-cursor-secret-with-at-least-32-bytes"
 
@@ -158,6 +164,13 @@ async def test_readme_order_replays_before_long_lived_app_then_serves_lineage(
                 f"/api/signals/{signal.id}/feedback",
                 json={"feedback_type": "VALUABLE", "comment": "证据链清晰"},
             )
+            evidence_after_feedback = await client.get(
+                f"/api/signals/{signal.id}/evidence"
+            )
+            replay_first, replay_concurrent = await asyncio.gather(
+                client.post("/api/replays", json={}),
+                client.post("/api/replays", json={}),
+            )
 
         assert signal_list.status_code == 200
         assert [item["status"] for item in signal_list.json()["items"]] == [
@@ -165,6 +178,8 @@ async def test_readme_order_replays_before_long_lived_app_then_serves_lineage(
         ]
         assert detail.status_code == 200
         assert detail.json()["pending"] is False
+        assert detail.json()["outcome"]["direction"] == "DOWN"
+        assert detail.json()["outcome"]["evidence_status"] == "RECORDED"
         assert "counter_evidence" in detail.json()
         assert "unknowns" in detail.json()
         assert evidence.status_code == 200
@@ -175,19 +190,65 @@ async def test_readme_order_replays_before_long_lived_app_then_serves_lineage(
             "RuleCondition",
             "SignalCandidate",
             "AgentDecision",
+            "Outcome",
         }.issubset({item["kind"] for item in evidence.json()["references"]})
         assert feedback.status_code == 201
+        assert feedback.json()["evidence_status"] == "RECORDED"
+        assert feedback.json()["evidence_ref"].startswith("whysignal:userfeedback:")
+        assert evidence_after_feedback.status_code == 200
+        assert {item["kind"] for item in evidence_after_feedback.json()["root_refs"]} >= {
+            "AgentDecision",
+            "Outcome",
+            "UserFeedback",
+        }
+        assert replay_first.status_code == replay_concurrent.status_code == 200
+        assert replay_first.json() == replay_concurrent.json()
+        assert replay_first.json()["fake_provider_call_count"] == 1
+        assert replay_first.json()["evaluated_outcome_count"] == 1
 
         async with session_factory() as session:
             persisted_feedback = await session.scalar(select(UserFeedbackRecord))
         assert persisted_feedback is not None
         assert persisted_feedback.signal_id == signal.id
 
-        # 再次重启 adapter 后仍通过同一 HTTP 契约读取完整 lineage。
+        # 反馈证据暂态失败时 API 只确认 PG 事实，不虚称 Semantica 已完成。
+        failing_app = create_app(
+            settings,
+            dependencies=AppDependencies(
+                session_factory=session_factory,
+                evidence_port=FailOnceFeedbackEvidence(restarted_evidence),  # type: ignore[arg-type]
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=failing_app),
+            base_url="http://acceptance",
+        ) as client:
+            pending_feedback = await client.post(
+                f"/api/signals/{signal.id}/feedback",
+                json={"feedback_type": "NOISE", "comment": "需要更多反向证据"},
+            )
+        assert pending_feedback.status_code == 201
+        assert pending_feedback.json()["evidence_status"] == "PENDING"
+        assert pending_feedback.json()["evidence_ref"] is None
+        async with session_factory() as session:
+            pending_outbox = await session.scalar(
+                select(PostDecisionEvidenceOutboxRecord).where(
+                    PostDecisionEvidenceOutboxRecord.aggregate_id
+                    == UUID(pending_feedback.json()["id"])
+                )
+            )
+        assert pending_outbox is not None and pending_outbox.status == "PENDING"
+
+        # 再次重启 adapter 后由 worker 恢复 pending，且不重复 PG 反馈事实。
         second_restart = SemanticaAdapter(
             semantica_root / "provenance.db",
             semantica_root / "agent_state",
         )
+        recovered = await PostDecisionEvidenceService(
+            session_factory,
+            second_restart,
+        ).recover_pending()
+        assert [item.status for item in recovered] == ["RECORDED"]
         restarted_app = create_app(
             settings,
             dependencies=AppDependencies(
@@ -203,7 +264,9 @@ async def test_readme_order_replays_before_long_lived_app_then_serves_lineage(
                 f"/api/signals/{signal.id}/evidence"
             )
         assert lineage_after_restart.status_code == 200
-        assert lineage_after_restart.json() == evidence.json()
+        assert {
+            item["kind"] for item in lineage_after_restart.json()["root_refs"]
+        } >= {"AgentDecision", "Outcome", "UserFeedback"}
 
         paths = {path.casefold() for path in restarted_app.openapi()["paths"]}
         forbidden_fragments = ("order", "trade", "withdraw")
@@ -214,6 +277,25 @@ async def test_readme_order_replays_before_long_lived_app_then_serves_lineage(
         )
     finally:
         await engine.dispose()
+
+
+class FailOnceFeedbackEvidence:
+    """只在首次 UserFeedback Semantica 边界注入暂态故障。"""
+
+    def __init__(self, delegate: SemanticaAdapter) -> None:
+        self._delegate = delegate
+        self._failed = False
+
+    def __getattr__(self, name: str) -> object:
+        """其余证据能力全部委托真实 adapter。"""
+        return getattr(self._delegate, name)
+
+    def record_feedback(self, *args: object, **kwargs: object) -> object:
+        """首次失败，重启后的真实 adapter 可按稳定 ID 恢复。"""
+        if not self._failed:
+            self._failed = True
+            raise OSError("temporary feedback evidence failure")
+        return self._delegate.record_feedback(*args, **kwargs)  # type: ignore[arg-type]
 
 
 async def _run_alembic(database_url: str) -> None:

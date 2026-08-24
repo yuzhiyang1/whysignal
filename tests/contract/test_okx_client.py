@@ -156,6 +156,66 @@ async def test_only_btc_usdt_swap_is_accepted_before_any_request() -> None:
             await client.fetch_snapshot("ETH-USDT-SWAP", AS_OF)
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "field_name", "invalid_value"),
+    [
+        ("/api/v5/market/ticker", "last", "NaN"),
+        ("/api/v5/market/ticker", "vol24h", "Infinity"),
+        ("/api/v5/public/open-interest", "oi", "-Infinity"),
+        ("/api/v5/market/ticker", "last", "0"),
+        ("/api/v5/market/ticker", "vol24h", "-1"),
+        ("/api/v5/public/open-interest", "oi", "0"),
+        ("/api/v5/public/funding-rate", "fundingRate", "NaN"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_okx_rejects_non_finite_and_non_positive_market_values(
+    endpoint: str,
+    field_name: str,
+    invalid_value: str,
+) -> None:
+    """live 边界拒绝非有限数，且价格、成交量和 OI 必须严格为正。"""
+    responses = {
+        "/api/v5/market/ticker": _fixture("ticker.json"),
+        "/api/v5/public/open-interest": _fixture("open_interest.json"),
+        "/api/v5/public/funding-rate": _fixture("funding_rate.json"),
+    }
+    records = responses[endpoint]["data"]
+    assert isinstance(records, list) and isinstance(records[0], dict)
+    records[0][field_name] = invalid_value
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=responses[request.url.path])
+
+    async with OkxPublicMarketClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(OkxPayloadError, match="有限|正数") as raised:
+            await client.fetch_snapshot("BTC-USDT-SWAP", AS_OF)
+
+    assert raised.value.category == "OKX_NUMERIC_DOMAIN_ERROR"
+
+
+@pytest.mark.parametrize("funding_rate", ["0", "-0.0001"])
+@pytest.mark.asyncio
+async def test_okx_accepts_finite_zero_or_negative_funding(funding_rate: str) -> None:
+    """资金费率允许有限的零和负值，不能套用价格类正数约束。"""
+    responses = {
+        "/api/v5/market/ticker": _fixture("ticker.json"),
+        "/api/v5/public/open-interest": _fixture("open_interest.json"),
+        "/api/v5/public/funding-rate": _fixture("funding_rate.json"),
+    }
+    records = responses["/api/v5/public/funding-rate"]["data"]
+    assert isinstance(records, list) and isinstance(records[0], dict)
+    records[0]["fundingRate"] = funding_rate
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=responses[request.url.path])
+
+    async with OkxPublicMarketClient(transport=httpx.MockTransport(handler)) as client:
+        snapshot = await client.fetch_snapshot("BTC-USDT-SWAP", AS_OF)
+
+    assert snapshot.funding_rate == Decimal(funding_rate)
+
+
 def _fixture(name: str) -> dict[str, object]:
     """读取镜像 OKX 文档必要字段的离线夹具。"""
     return json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))

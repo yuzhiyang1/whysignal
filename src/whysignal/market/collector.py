@@ -81,32 +81,24 @@ class MarketCollector:
             await self._record_gap(cycle_started_at, error.category, details)
             raise MarketCollectionFailed(error.category, str(error)) from error
 
-        await self._persist_snapshot(snapshot)
+        try:
+            await self._persist_snapshot(snapshot)
+        except Exception as error:  # noqa: BLE001 - PG/驱动故障必须形成独立 gap
+            failure = MarketCollectionFailed(
+                "PERSISTENCE_ERROR",
+                "atomic snapshot persistence failed",
+                details={"error_type": type(error).__name__},
+            )
+            await self._record_gap(cycle_started_at, failure.category, failure.details)
+            raise failure from error
         return snapshot
 
     async def _persist_snapshot(self, snapshot: MarketSnapshot) -> None:
         """仅在四项均存在且同周期新鲜时，才将它们分别以稳定 kind 幂等入库。"""
-        price, volume_24h, open_interest, funding_rate = _required_values(snapshot)
-        collection_slot_at = snapshot.collection_slot_at
-        if collection_slot_at is None:  # pragma: no cover - collect 已显式绑定周期槽
+        _required_values(snapshot)
+        if snapshot.collection_slot_at is None:  # pragma: no cover - collect 已显式绑定周期槽
             raise RuntimeError("完整市场快照缺少 collection_slot_at")
-        observations = (
-            ("PRICE", price, "USDT", snapshot.price_observed_at),
-            ("VOLUME_24H", volume_24h, "CONTRACT", snapshot.price_observed_at),
-            ("OPEN_INTEREST", open_interest, "CONTRACT", snapshot.open_interest_observed_at),
-            ("FUNDING_RATE", funding_rate, "RATE", snapshot.funding_observed_at),
-        )
-        for kind, value, unit, observed_at in observations:
-            await self._observation_writer.get_or_create(
-                source="OKX",
-                instrument=snapshot.instrument,
-                observed_at=observed_at,
-                collection_slot_at=collection_slot_at,
-                kind=kind,
-                numeric_value=value,
-                unit=unit,
-                snapshot={"decimal_value": str(value)},
-            )
+        await self._observation_writer.write_snapshot(snapshot)
 
     async def _record_gap(
         self, collected_at: datetime, category: str, details: dict[str, JsonValue]
@@ -114,14 +106,10 @@ class MarketCollector:
         """复用既有 market_observations 保存缺口，不吞掉导致规则误触发的异常。"""
         snapshot: dict[str, JsonValue] = {"category": category, **details}
         snapshot["endpoint"] = normalize_gap_endpoint(snapshot.get("endpoint"))
-        await self._observation_writer.get_or_create(
-            source="OKX",
-            instrument=SUPPORTED_INSTRUMENT,
-            observed_at=collected_at,
-            kind="COLLECTION_GAP",
-            numeric_value=None,
-            unit=None,
-            snapshot=snapshot,
+        await self._observation_writer.write_gap(
+            collected_at=collected_at,
+            category=category,
+            details=snapshot,
         )
 
 
@@ -140,6 +128,26 @@ def _validate_snapshot(
             "MISSING_FIELDS",
             ",".join(missing_fields),
             details={"missing_fields": list(missing_fields)},
+        )
+    price, volume_24h, open_interest, funding_rate = _required_values(snapshot)
+    values = {
+        "price": price,
+        "volume_24h": volume_24h,
+        "open_interest": open_interest,
+        "funding_rate": funding_rate,
+    }
+    invalid_finite = tuple(name for name, value in values.items() if not value.is_finite())
+    invalid_positive = tuple(
+        name
+        for name in ("price", "volume_24h", "open_interest")
+        if values[name].is_finite() and values[name] <= 0
+    )
+    if invalid_finite or invalid_positive:
+        invalid_fields = tuple(dict.fromkeys((*invalid_finite, *invalid_positive)))
+        raise MarketCollectionFailed(
+            "INVALID_NUMERIC_VALUE",
+            ",".join(invalid_fields),
+            details={"invalid_fields": list(invalid_fields)},
         )
     timestamps = snapshot.timestamps()
     skew_seconds = (max(timestamps) - min(timestamps)).total_seconds()

@@ -27,10 +27,8 @@ class FeatureEngine:
         self._formula_version = formula_version
 
     def calculate(self, window: FeatureWindow, as_of: datetime) -> FeatureResult:
-        """只使用截至 as_of 的完整窗口快照，缺口或不可信输入均失败关闭。"""
+        """按计划窗口验槽，并以独立事件 cutoff 拒绝未来组件数据。"""
         _require_utc(as_of, "as_of")
-        if as_of < window.window_end:
-            raise FeatureCalculationError("WINDOW_INCOMPLETE: as_of 早于 window_end")
 
         snapshots = _validated_snapshots(window, as_of)
         first_snapshot = snapshots[0]
@@ -72,8 +70,8 @@ def _validated_snapshots(window: FeatureWindow, as_of: datetime) -> tuple[Market
     if len(snapshots) < 2:
         raise FeatureCalculationError("WINDOW_INSUFFICIENT: 至少需要两条完整快照")
     observed_times = tuple(_collection_slot_at(snapshot) for snapshot in snapshots)
-    if any(observed_at > as_of for observed_at in observed_times):
-        raise FeatureCalculationError("FUTURE_DATA: 快照晚于 as_of")
+    if any(observed_at > window.window_end for observed_at in observed_times):
+        raise FeatureCalculationError("FUTURE_DATA: 采集槽晚于计划窗口")
     expected_slots = _expected_slots(window.window_start, window.window_end)
     if len(set(observed_times)) != len(observed_times):
         raise FeatureCalculationError("WINDOW_SLOT_DUPLICATE: collection slot 重复")

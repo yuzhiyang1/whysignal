@@ -23,6 +23,7 @@ from whysignal.persistence.models import (
     InvestigationAttemptRecord,
     MarketObservationRecord,
     NotificationAttemptRecord,
+    PostDecisionEvidenceOutboxRecord,
     SignalOutcomeRecord,
     SignalRecord,
     UserFeedbackRecord,
@@ -74,6 +75,20 @@ class SignalOutcomeIdempotencyConflict(RuntimeError):
     """同一信号的事后评估已绑定到不同事件时间或结果。"""
 
 
+class PostDecisionEvidenceIdempotencyConflict(RuntimeError):
+    """同一事后事实的证据 outbox 已绑定到不同不可变载荷。"""
+
+
+@dataclass(frozen=True, slots=True)
+class PostDecisionEvidenceLease:
+    """事后证据 outbox 一次 claim 产生的 fencing token。"""
+
+    outbox_id: UUID
+    signal_id: UUID
+    owner: str
+    epoch: int
+
+
 class MarketObservationRepository:
     """按公共行情来源及观察窗口幂等保存市场观察。"""
 
@@ -88,7 +103,7 @@ class MarketObservationRepository:
         window_end: datetime,
         as_of: datetime,
     ) -> tuple[MarketObservationRecord, ...]:
-        """读取截至 as_of 且采集槽位于闭区间内的非缺口 observation。"""
+        """按计划槽闭区间取数，并用独立事件 cutoff 隔离未来 observation。"""
         _require_supported_instrument(instrument)
         for field_name, value in (
             ("window_start", window_start),
@@ -104,7 +119,6 @@ class MarketObservationRepository:
                 MarketObservationRecord.instrument == instrument,
                 MarketObservationRecord.collection_slot_at >= window_start,
                 MarketObservationRecord.collection_slot_at <= window_end,
-                MarketObservationRecord.collection_slot_at <= as_of,
                 MarketObservationRecord.observed_at <= as_of,
                 MarketObservationRecord.kind != "COLLECTION_GAP",
             )
@@ -425,6 +439,200 @@ class SignalOutcomeRepository:
         if not matches:
             raise SignalOutcomeIdempotencyConflict("同一信号的 Outcome 重试语义不一致")
         return existing
+
+
+class PostDecisionEvidenceOutboxRepository:
+    """以不可变 payload、短租约和 epoch 恢复事后 Semantica 副作用。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(
+        self,
+        *,
+        signal_id: UUID,
+        aggregate_kind: str,
+        aggregate_id: UUID,
+        payload: Mapping[str, JsonValue],
+    ) -> PostDecisionEvidenceOutboxRecord:
+        """创建唯一 outbox；重试必须与首次提交的业务载荷逐字段一致。"""
+        requested = dict(payload)
+        statement = (
+            insert(PostDecisionEvidenceOutboxRecord)
+            .values(
+                signal_id=signal_id,
+                aggregate_kind=aggregate_kind,
+                aggregate_id=aggregate_id,
+                status="PENDING",
+                payload=requested,
+            )
+            .on_conflict_do_nothing()
+            .returning(PostDecisionEvidenceOutboxRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+        existing = await self.find_by_aggregate(aggregate_kind, aggregate_id)
+        if existing is None:  # pragma: no cover - 仅数据库约束被外部破坏时发生
+            raise RuntimeError("事后证据 outbox 幂等冲突后未找到原记录")
+        if existing.signal_id != signal_id or existing.payload != requested:
+            raise PostDecisionEvidenceIdempotencyConflict(
+                "事后证据 outbox 已绑定不同信号或 payload"
+            )
+        return existing
+
+    async def find_by_aggregate(
+        self,
+        aggregate_kind: str,
+        aggregate_id: UUID,
+    ) -> PostDecisionEvidenceOutboxRecord | None:
+        """按事实类型与事实 ID 读取唯一 outbox。"""
+        return cast(
+            PostDecisionEvidenceOutboxRecord | None,
+            await self._session.scalar(
+                select(PostDecisionEvidenceOutboxRecord).where(
+                    PostDecisionEvidenceOutboxRecord.aggregate_kind
+                    == aggregate_kind,
+                    PostDecisionEvidenceOutboxRecord.aggregate_id == aggregate_id,
+                )
+            ),
+        )
+
+    async def list_for_signal(
+        self,
+        signal_id: UUID,
+    ) -> tuple[PostDecisionEvidenceOutboxRecord, ...]:
+        """按事实创建顺序列出某信号全部事后证据状态。"""
+        return tuple(
+            await self._session.scalars(
+                select(PostDecisionEvidenceOutboxRecord)
+                .where(PostDecisionEvidenceOutboxRecord.signal_id == signal_id)
+                .order_by(
+                    PostDecisionEvidenceOutboxRecord.created_at,
+                    PostDecisionEvidenceOutboxRecord.id,
+                )
+            )
+        )
+
+    async def list_pending(
+        self,
+        *,
+        limit: int,
+    ) -> tuple[PostDecisionEvidenceOutboxRecord, ...]:
+        """稳定列出待恢复 outbox，claim 时再做活动租约判断。"""
+        return tuple(
+            await self._session.scalars(
+                select(PostDecisionEvidenceOutboxRecord)
+                .where(PostDecisionEvidenceOutboxRecord.status == "PENDING")
+                .order_by(
+                    PostDecisionEvidenceOutboxRecord.created_at,
+                    PostDecisionEvidenceOutboxRecord.id,
+                )
+                .limit(limit)
+            )
+        )
+
+    async def claim(
+        self,
+        *,
+        outbox_id: UUID,
+        owner: str,
+        now: datetime,
+        lease_expires_at: datetime,
+    ) -> tuple[PostDecisionEvidenceOutboxRecord, PostDecisionEvidenceLease] | None:
+        """锁行 claim pending；活动他主租约或已完成记录立即返回 None。"""
+        row = await self._session.scalar(
+            select(PostDecisionEvidenceOutboxRecord)
+            .where(PostDecisionEvidenceOutboxRecord.id == outbox_id)
+            .with_for_update()
+        )
+        if row is None or row.status != "PENDING":
+            return None
+        if (
+            row.lease_owner not in (None, owner)
+            and row.lease_expires_at is not None
+            and row.lease_expires_at > now
+        ):
+            return None
+        row.lease_epoch += 1
+        row.lease_owner = owner
+        row.lease_expires_at = lease_expires_at
+        await self._session.flush()
+        return row, PostDecisionEvidenceLease(
+            outbox_id=row.id,
+            signal_id=row.signal_id,
+            owner=owner,
+            epoch=row.lease_epoch,
+        )
+
+    async def renew_fenced(
+        self,
+        lease: PostDecisionEvidenceLease,
+        *,
+        lease_expires_at: datetime,
+    ) -> None:
+        """只有当前 owner+epoch 的 pending outbox 可以续租。"""
+        await self._fenced_update(
+            lease,
+            {"lease_expires_at": lease_expires_at},
+        )
+
+    async def complete_fenced(
+        self,
+        lease: PostDecisionEvidenceLease,
+        *,
+        evidence_ref: Mapping[str, JsonValue],
+    ) -> None:
+        """保存稳定 EvidenceRef，并在同一更新中释放租约。"""
+        await self._fenced_update(
+            lease,
+            {
+                "status": "RECORDED",
+                "evidence_ref": dict(evidence_ref),
+                "lease_owner": None,
+                "lease_expires_at": None,
+                "last_error_type": None,
+            },
+        )
+
+    async def release_fenced(
+        self,
+        lease: PostDecisionEvidenceLease,
+        *,
+        error_type: str,
+    ) -> None:
+        """记录安全错误类型并释放当前 pending 租约。"""
+        await self._fenced_update(
+            lease,
+            {
+                "lease_owner": None,
+                "lease_expires_at": None,
+                "last_error_type": error_type,
+            },
+        )
+
+    async def _fenced_update(
+        self,
+        lease: PostDecisionEvidenceLease,
+        values: Mapping[str, object],
+    ) -> None:
+        """执行携带 id/signal/owner/epoch/status 的唯一事后证据更新入口。"""
+        updated = await self._session.scalar(
+            update(PostDecisionEvidenceOutboxRecord)
+            .where(
+                PostDecisionEvidenceOutboxRecord.id == lease.outbox_id,
+                PostDecisionEvidenceOutboxRecord.signal_id == lease.signal_id,
+                PostDecisionEvidenceOutboxRecord.status == "PENDING",
+                PostDecisionEvidenceOutboxRecord.lease_owner == lease.owner,
+                PostDecisionEvidenceOutboxRecord.lease_epoch == lease.epoch,
+            )
+            .values(**dict(values))
+            .returning(PostDecisionEvidenceOutboxRecord.id)
+        )
+        if updated is None:
+            raise LeaseLost(
+                f"事后证据租约已丢失：outbox={lease.outbox_id}, epoch={lease.epoch}"
+            )
 
 class InvestigationAttemptRepository:
     """以行锁、租约和单向 phase 管理可恢复调查 Saga。"""

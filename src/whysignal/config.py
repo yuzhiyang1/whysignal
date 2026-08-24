@@ -4,7 +4,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -74,12 +74,27 @@ def validate_feishu_webhook_url(webhook_url: str) -> None:
     """阻止 webhook 配置指向内网、明文 HTTP 或携带额外动态参数。"""
     parsed = urlparse(webhook_url)
     allowed_hosts = {"open.feishu.cn", "open.larksuite.com"}
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("feishu_webhook_url 必须是飞书官方固定 HTTPS webhook URL") from error
+    decoded_path = unquote(parsed.path)
+    path_prefix = "/open-apis/bot/v2/hook/"
+    token = decoded_path.removeprefix(path_prefix)
+    exact_token_path = (
+        decoded_path.startswith(path_prefix)
+        and bool(token)
+        and "/" not in token
+        and token.isascii()
+        and all(character.isalnum() or character in "-_" for character in token)
+    )
     if (
         parsed.scheme != "https"
         or parsed.hostname not in allowed_hosts
+        or port not in (None, 443)
         or parsed.username is not None
         or parsed.password is not None
-        or not parsed.path.startswith("/open-apis/bot/v2/hook/")
+        or not exact_token_path
         or parsed.query
         or parsed.fragment
     ):

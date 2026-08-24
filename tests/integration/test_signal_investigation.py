@@ -805,6 +805,191 @@ async def test_semantica_heartbeat_prevents_takeover_during_decision_write(
     assert model.calls == 1
 
 
+@pytest.mark.asyncio
+async def test_semantica_timeout_keeps_fence_until_blocking_thread_settles(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """to_thread 超时后旧线程 settle 前不得释放 lease 或与接管者并发写证据。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = BlockingDecisionEvidencePort(
+        SemanticaAdapter(tmp_path / "timeout-provenance.db", tmp_path / "timeout-state")
+    )
+    model = CountingFakeProvider()
+    first_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        lease_seconds=0.12,
+        semantica_timeout_seconds=5,
+    )
+    second_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        lease_seconds=0.12,
+        semantica_timeout_seconds=5,
+    )
+    first_task = asyncio.create_task(
+        first_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await asyncio.to_thread(evidence.started.wait)
+    await asyncio.sleep(5.25)
+
+    competing = await second_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    calls_before_settle = evidence.calls
+    evidence.release.set()
+    # Semantica 的本地索引落盘本身可能较慢；超时后必须等待它真实 settle。
+    timed_out = await asyncio.wait_for(first_task, timeout=20)
+    recovered = await first_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert competing.pending is True
+    assert calls_before_settle == 1
+    assert timed_out.pending is True
+    assert recovered.status is SignalStatus.NOTIFIED
+    assert evidence.max_active_calls == 1
+    assert len(set(evidence.side_effect_refs)) == 1
+
+
+@pytest.mark.asyncio
+async def test_semantica_settle_fence_cannot_be_disabled_by_test_heartbeat_switch(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """测试用 heartbeat 开关不得关闭不可取消 Semantica 线程的强制 fencing。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = BlockingDecisionEvidencePort(
+        SemanticaAdapter(tmp_path / "forced-heartbeat.db", tmp_path / "forced-heartbeat-state")
+    )
+    model = CountingFakeProvider()
+    first_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        lease_seconds=0.12,
+        semantica_timeout_seconds=20,
+        heartbeat_enabled=False,
+    )
+    second_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        lease_seconds=0.12,
+        semantica_timeout_seconds=20,
+    )
+    first_task = asyncio.create_task(
+        first_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await asyncio.to_thread(evidence.started.wait)
+    await asyncio.sleep(0.25)
+    competing_task = asyncio.create_task(
+        second_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await asyncio.sleep(0.15)
+
+    calls_before_settle = evidence.calls
+    takeover_was_fenced = competing_task.done()
+    evidence.release.set()
+    completed, competing = await asyncio.gather(first_task, competing_task)
+
+    assert calls_before_settle == 1
+    assert takeover_was_fenced is True
+    assert completed.status is SignalStatus.NOTIFIED
+    assert competing.pending is True
+    assert evidence.max_active_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_semantica_cancellation_keeps_fence_until_blocking_thread_settles(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """取消等待者不能取消同步线程；底层 settle 前 takeover 仍必须失败。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    evidence = BlockingDecisionEvidencePort(
+        SemanticaAdapter(tmp_path / "cancel-provenance.db", tmp_path / "cancel-state")
+    )
+    model = CountingFakeProvider()
+    first_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        lease_seconds=0.12,
+        semantica_timeout_seconds=5,
+    )
+    second_service = SignalInvestigationService(
+        session_factory,
+        evidence,
+        model,
+        lease_seconds=0.12,
+        semantica_timeout_seconds=0.05,
+    )
+    first_task = asyncio.create_task(
+        first_service.investigate(
+            features=features,
+            rule_result=rule_result,
+            rule_config=config,
+            as_of=as_of,
+        )
+    )
+    await asyncio.to_thread(evidence.started.wait)
+    first_task.cancel()
+    await asyncio.sleep(0.25)
+
+    competing = await second_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+    calls_before_settle = evidence.calls
+    still_fenced = not first_task.done()
+    evidence.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first_task
+    recovered = await first_service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert competing.pending is True
+    assert calls_before_settle == 1
+    assert still_fenced is True
+    assert recovered.status is SignalStatus.NOTIFIED
+    assert evidence.max_active_calls == 1
+    assert len(set(evidence.side_effect_refs)) == 1
+
+
 @pytest.mark.parametrize(
     ("counter_count", "expected_status"),
     [
@@ -1129,6 +1314,10 @@ class BlockingDecisionEvidencePort(FailingEvidencePort):
         super().__init__(delegate, "never")
         self.started = threading.Event()
         self.release = threading.Event()
+        self.calls = 0
+        self.active_calls = 0
+        self.max_active_calls = 0
+        self.side_effect_refs: list[str] = []
 
     def record_decision(
         self,
@@ -1137,10 +1326,18 @@ class BlockingDecisionEvidencePort(FailingEvidencePort):
         used_refs: tuple[EvidenceRef, ...] | list[EvidenceRef],
     ) -> EvidenceRef:
         """通知测试线程后等待释放，再委托真实 Semantica 写入。"""
+        self.calls += 1
+        self.active_calls += 1
+        self.max_active_calls = max(self.max_active_calls, self.active_calls)
         self.started.set()
-        if not self.release.wait(timeout=5):
-            raise TimeoutError("测试未及时释放 Semantica 写边界")
-        return self._delegate.record_decision(decision, parent_ref, used_refs)
+        try:
+            if not self.release.wait(timeout=15):
+                raise TimeoutError("测试未及时释放 Semantica 写边界")
+            ref = self._delegate.record_decision(decision, parent_ref, used_refs)
+            self.side_effect_refs.append(ref.entity_id)
+            return ref
+        finally:
+            self.active_calls -= 1
 
 
 class CountingFakeProvider:

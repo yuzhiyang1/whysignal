@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal, cast
@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from whysignal.evidence.models import JsonValue
+from whysignal.evidence.post_decision import PostDecisionEvidenceService
 from whysignal.features.engine import FeatureEngine
 from whysignal.features.models import FeatureWindow
 from whysignal.market.collector import MarketCollector
@@ -23,6 +24,7 @@ from whysignal.persistence.models import MarketObservationRecord
 from whysignal.persistence.repositories import (
     MarketObservationRepository,
 )
+from whysignal.replay.service import EvaluationService
 from whysignal.rules.models import ShortCrowdingConfig
 from whysignal.rules.short_crowding import ShortCrowdingRule
 from whysignal.signals.models import SignalStatus
@@ -48,34 +50,77 @@ class ObservationJobResult(BaseModel):
 
 
 class TransactionalMarketObservationWriter:
-    """让 collector 的每条 observation 在独立短事务中持久化。"""
+    """让 collector 的四组件快照以单一短事务零或四提交。"""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        fault_injector: Callable[[int, str], None] | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._fault_injector = fault_injector or (lambda index, phase: None)
 
-    async def get_or_create(
+    async def write_snapshot(self, snapshot: MarketSnapshot) -> tuple[object, ...]:
+        """在同一事务按固定顺序写四行；任一 insert/commit 失败由 PG 全量回滚。"""
+        collection_slot_at = snapshot.collection_slot_at
+        if collection_slot_at is None:
+            raise ValueError("原子市场快照缺少 collection_slot_at")
+        values = (
+            ("PRICE", snapshot.price, "USDT", snapshot.price_observed_at),
+            (
+                "VOLUME_24H",
+                snapshot.volume_24h,
+                "CONTRACT",
+                snapshot.volume_observed_at or snapshot.price_observed_at,
+            ),
+            (
+                "OPEN_INTEREST",
+                snapshot.open_interest,
+                "CONTRACT",
+                snapshot.open_interest_observed_at,
+            ),
+            ("FUNDING_RATE", snapshot.funding_rate, "RATE", snapshot.funding_observed_at),
+        )
+        if any(value is None for _, value, _, _ in values):
+            raise ValueError("原子市场快照四组件不能为空")
+        records: list[object] = []
+        async with self._session_factory() as session, session.begin():
+            repository = MarketObservationRepository(session)
+            for index, (kind, numeric_value, unit, observed_at) in enumerate(values, 1):
+                record = await repository.get_or_create(
+                    source="OKX",
+                    instrument=snapshot.instrument,
+                    observed_at=observed_at,
+                    kind=kind,
+                    collection_slot_at=collection_slot_at,
+                    numeric_value=cast(Decimal, numeric_value),
+                    unit=unit,
+                    snapshot={"decimal_value": str(numeric_value)},
+                )
+                records.append(record)
+                self._fault_injector(index, "AFTER_INSERT")
+            self._fault_injector(4, "BEFORE_COMMIT")
+        return tuple(records)
+
+    async def write_gap(
         self,
         *,
-        source: str,
-        instrument: str,
-        observed_at: datetime,
-        kind: str,
-        collection_slot_at: datetime | None = None,
-        numeric_value: Decimal | None = None,
-        unit: str | None = None,
-        snapshot: Mapping[str, JsonValue] | None = None,
+        collected_at: datetime,
+        category: str,
+        details: Mapping[str, JsonValue],
     ) -> object:
-        """复用真实仓储的幂等边界并立即提交，避免旧数据冒充当前采集。"""
+        """新开短事务保存 gap，确保永不提交失败 snapshot 的旧会话。"""
+        snapshot = details
         async with self._session_factory() as session, session.begin():
             return await MarketObservationRepository(session).get_or_create(
-                source=source,
-                instrument=instrument,
-                observed_at=observed_at,
-                kind=kind,
-                collection_slot_at=collection_slot_at,
-                numeric_value=numeric_value,
-                unit=unit,
-                snapshot=snapshot,
+                source="OKX",
+                instrument="BTC-USDT-SWAP",
+                observed_at=collected_at,
+                kind="COLLECTION_GAP",
+                numeric_value=None,
+                unit=None,
+                snapshot={"category": category, **dict(snapshot)},
             )
 
 
@@ -170,6 +215,8 @@ class ObservationJob:
         rule_config: ShortCrowdingConfig,
         investigation_service: SignalInvestigationService,
         notification_service: NotificationService,
+        evaluation_service: EvaluationService | None = None,
+        post_decision_service: PostDecisionEvidenceService | None = None,
     ) -> None:
         """注入全部端口，构造阶段不访问数据库或网络。"""
         self._session_factory = session_factory
@@ -179,6 +226,8 @@ class ObservationJob:
         self._rule = ShortCrowdingRule(rule_config)
         self._investigation = investigation_service
         self._notification = notification_service
+        self._evaluation = evaluation_service
+        self._post_decision = post_decision_service
 
     async def run(self, as_of: datetime) -> ObservationJobResult:
         """执行一次有锁闭环；分阶段归类异常且绝不吞掉 cancellation。"""
@@ -219,19 +268,32 @@ class ObservationJob:
                     type(error).__name__,
                 )
             stage = "collect"
-            await self._collector.collect(as_of)
+            collected_snapshot = await self._collector.collect(as_of)
+            # 计划槽只定义窗口是否闭合；四组件全部到达的事件时间才定义可见性。
+            data_available_at = collected_snapshot.data_available_at()
+            stage = "post_decision_recovery"
+            if self._post_decision is not None:
+                await self._post_decision.recover_pending()
+            stage = "evaluation"
+            if self._evaluation is not None:
+                await self._evaluation.recover_due(
+                    evaluation_as_of=data_available_at
+                )
             stage = "feature"
             features = self._feature_engine.calculate(
                 FeatureWindow(
                     window_start=as_of
                     - timedelta(minutes=self._rule_config.window_minutes),
                     window_end=as_of,
-                    snapshots=await self._load_window_snapshots(as_of),
+                    snapshots=await self._load_window_snapshots(
+                        window_end=as_of,
+                        visibility_as_of=data_available_at,
+                    ),
                 ),
-                as_of,
+                data_available_at,
             )
             stage = "rule"
-            rule_result = self._rule.evaluate(features, as_of)
+            rule_result = self._rule.evaluate(features, data_available_at)
             if not rule_result.matched:
                 return ObservationJobResult(
                     status="COMPLETED",
@@ -243,7 +305,7 @@ class ObservationJob:
                 features=features,
                 rule_result=rule_result,
                 rule_config=self._rule_config,
-                as_of=as_of,
+                as_of=data_available_at,
             )
             notification_status: str | None = None
             if outcome.status is SignalStatus.NOTIFIED:
@@ -276,15 +338,20 @@ class ObservationJob:
         finally:
             await asyncio.shield(lock.release())
 
-    async def _load_window_snapshots(self, as_of: datetime) -> tuple[MarketSnapshot, ...]:
-        """从真实 PG 读取当前窗口，按采集槽重建完整快照。"""
+    async def _load_window_snapshots(
+        self,
+        *,
+        window_end: datetime,
+        visibility_as_of: datetime,
+    ) -> tuple[MarketSnapshot, ...]:
+        """按计划槽闭合窗口，并只读取原子快照 cutoff 之前的真实 PG 行。"""
         async with self._session_factory() as session:
             rows = await MarketObservationRepository(session).list_window(
                 instrument="BTC-USDT-SWAP",
-                window_start=as_of
+                window_start=window_end
                 - timedelta(minutes=self._rule_config.window_minutes),
-                window_end=as_of,
-                as_of=as_of,
+                window_end=window_end,
+                as_of=visibility_as_of,
             )
         return _snapshots_from_rows(rows)
 
@@ -321,6 +388,7 @@ def _snapshots_from_rows(
                 open_interest=cast(Decimal, open_interest.numeric_value),
                 funding_rate=cast(Decimal, funding.numeric_value),
                 price_observed_at=price.observed_at,
+                volume_observed_at=volume.observed_at,
                 open_interest_observed_at=open_interest.observed_at,
                 funding_observed_at=funding.observed_at,
                 collection_slot_at=slot,

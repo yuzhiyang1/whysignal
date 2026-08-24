@@ -23,18 +23,22 @@ from whysignal.evidence.models import (
     JsonValue,
 )
 from whysignal.evidence.port import EvidencePort
+from whysignal.evidence.post_decision import PostDecisionEvidenceService
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.features.engine import FeatureEngine
 from whysignal.features.models import FeatureWindow
 from whysignal.market.models import MarketSnapshot
 from whysignal.persistence.models import (
     EvidenceRefRecord,
+    InvestigationAttemptRecord,
     MarketObservationRecord,
+    PostDecisionEvidenceOutboxRecord,
     SignalOutcomeRecord,
     SignalRecord,
 )
 from whysignal.persistence.repositories import (
     MarketObservationRepository,
+    PostDecisionEvidenceOutboxRepository,
     SignalOutcomeRepository,
     SignalRepository,
 )
@@ -61,17 +65,19 @@ _DUPLICATE_DEFINITION = (
 
 
 class EvaluationService:
-    """只在固定结果窗口到期后计算并持久化事后市场表现。"""
+    """仅从已持久化信号与 PG observation 幂等计算实时事后表现。"""
 
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
-        dataset: ReplayDataset,
         evidence_port: EvidencePort,
+        post_decision_service: PostDecisionEvidenceService | None = None,
     ) -> None:
         self._session_factory = session_factory
-        self._dataset = dataset
-        self._evidence = evidence_port
+        self._post_decision = post_decision_service or PostDecisionEvidenceService(
+            session_factory,
+            evidence_port,
+        )
 
     async def evaluate(
         self,
@@ -79,19 +85,31 @@ class EvaluationService:
         signal_id: UUID,
         evaluation_as_of: datetime,
     ) -> SignalOutcomeRecord | None:
-        """到期前不读取也不写入后续结果，到期后按事件时间计算一次。"""
-        due_at = self._dataset.candidate_as_of + timedelta(
-            minutes=self._dataset.evaluation_window_minutes
-        )
-        if evaluation_as_of < due_at:
-            return None
+        """按信号自身窗口评估；PG 事实先提交，Semantica 由 outbox 恢复。"""
+        _require_utc(evaluation_as_of, "evaluation_as_of")
         async with self._session_factory() as session:
             signal = await session.get(SignalRecord, signal_id)
             if signal is None:
                 raise KeyError(f"信号不存在：{signal_id}")
+            due_at = signal.evaluation_due_at
+            if evaluation_as_of < due_at:
+                return None
+            existing = await SignalOutcomeRepository(session).find(signal_id)
+            if existing is not None:
+                aggregate_id = existing.id
+                outcome = existing
+                # 已有 PG 事实不能被新的 wall clock 或参数改写，只恢复同一 outbox。
+                await self._post_decision.process_aggregate("OUTCOME", aggregate_id)
+                return outcome
+            if SignalStatus(signal.status) not in {
+                SignalStatus.NOTIFIED,
+                SignalStatus.SUPPRESSED,
+                SignalStatus.INCONCLUSIVE,
+            }:
+                return None
             rows = await MarketObservationRepository(session).list_window(
-                instrument=self._dataset.instrument,
-                window_start=self._dataset.candidate_as_of,
+                instrument=signal.instrument,
+                window_start=signal.window_end,
                 window_end=due_at,
                 as_of=evaluation_as_of,
             )
@@ -101,14 +119,22 @@ class EvaluationService:
                     EvidenceRefRecord.evidence_kind == EvidenceKind.SIGNAL_CANDIDATE.value,
                 )
             )
+            attempt = await session.scalar(
+                select(InvestigationAttemptRecord).where(
+                    InvestigationAttemptRecord.signal_id == signal_id
+                )
+            )
         if candidate_record is None:
             raise RuntimeError("Outcome 缺少 SignalCandidate EvidenceRef")
+        if attempt is None:
+            raise RuntimeError("Outcome 缺少 investigation attempt")
+        _validate_candidate_binding(signal, candidate_record, attempt)
         price_rows = tuple(row for row in rows if row.kind == "PRICE")
         _validate_evaluation_price_window(
             price_rows,
-            self._dataset.candidate_as_of,
+            signal.window_end,
             due_at,
-            self._dataset.interval_minutes,
+            5,
         )
         first_price = _required_numeric_value(price_rows[0])
         realized_return = _percentage_change(
@@ -121,27 +147,32 @@ class EvaluationService:
         )
         direction = "UP" if realized_return > 0 else "DOWN" if realized_return < 0 else "FLAT"
         candidate_ref = _evidence_ref_from_record(candidate_record)
-        observation_refs = tuple(
-            self._evidence.record_observation(_evidence_observation(row))
-            for row in price_rows
-        )
+        observations = tuple(_evidence_observation(row) for row in price_rows)
         outcome_id = uuid5(
             NAMESPACE_URL,
             f"{signal_id}|outcome.v1|{due_at.isoformat()}",
         )
         snapshot: dict[str, JsonValue] = {
-            "dataset_id": self._dataset.dataset_id,
-            "data_classification": self._dataset.data_classification,
             "evaluation_due_at": due_at.isoformat(),
             "evaluated_at": evaluation_as_of.isoformat(),
+            "instrument": signal.instrument,
+            "rule_version": signal.rule_version,
+            "signal_window_start": signal.window_start.isoformat(),
+            "signal_window_end": signal.window_end.isoformat(),
             "start_price": str(first_price),
             "end_price": str(_required_numeric_value(price_rows[-1])),
             "realized_return_pct": str(realized_return),
             "max_abs_move_pct": str(max_abs_move),
             "snapshot_slots": [item.collection_slot_at.isoformat() for item in price_rows],
             "candidate_evidence_ref": _ref_payload(candidate_ref),
-            "evaluation_observation_refs": [_ref_payload(item) for item in observation_refs],
         }
+        classifications = {
+            str(row.snapshot.get("data_classification"))
+            for row in price_rows
+            if row.snapshot.get("data_classification") is not None
+        }
+        if classifications:
+            snapshot["data_classification"] = sorted(classifications)[0]
         evidence_outcome = EvidenceOutcome(
             external_id=f"signal-outcome:{signal.idempotency_key}:outcome.v1",
             outcome_id=str(outcome_id),
@@ -162,21 +193,27 @@ class EvaluationService:
                 }
             ),
             metadata={
-                "dataset_id": self._dataset.dataset_id,
-                "data_classification": self._dataset.data_classification,
                 "candidate_key": signal.idempotency_key,
+                "rule_version": signal.rule_version,
+                "window_start": signal.window_start.isoformat(),
+                "window_end": signal.window_end.isoformat(),
             },
         )
-        outcome_ref = self._evidence.record_outcome(
+        outbox_payload = _outcome_outbox_payload(
             evidence_outcome,
             candidate_ref,
-            observation_refs,
+            observations,
         )
-        self._evidence.flush()
-        snapshot["outcome_evidence_ref"] = _ref_payload(outcome_ref)
         async with self._session_factory() as session, session.begin():
-            signal_repository = SignalRepository(session)
-            signal = await signal_repository.lock_for_update(signal_id)
+            locked_signal = await SignalRepository(session).lock_for_update(signal_id)
+            if (
+                locked_signal.instrument != signal.instrument
+                or locked_signal.rule_version != signal.rule_version
+                or locked_signal.window_start != signal.window_start
+                or locked_signal.window_end != signal.window_end
+                or locked_signal.evaluation_due_at != due_at
+            ):
+                raise RuntimeError("EVALUATION_SIGNAL_BINDING_CHANGED")
             repository = SignalOutcomeRepository(session)
             outcome_record = await repository.get_or_create(
                 outcome_id=outcome_id,
@@ -188,9 +225,52 @@ class EvaluationService:
                 max_abs_move_pct=max_abs_move,
                 snapshot=snapshot,
             )
-            if SignalStatus(signal.status) is not SignalStatus.EVALUATED:
-                await signal_repository.transition_status(signal, SignalStatus.EVALUATED)
-            return outcome_record
+            await PostDecisionEvidenceOutboxRepository(session).get_or_create(
+                signal_id=signal_id,
+                aggregate_kind="OUTCOME",
+                aggregate_id=outcome_id,
+                payload=outbox_payload,
+            )
+        await self._post_decision.process_aggregate("OUTCOME", outcome_id)
+        return outcome_record
+
+    async def recover_due(
+        self,
+        *,
+        evaluation_as_of: datetime,
+        limit: int = 100,
+    ) -> tuple[SignalOutcomeRecord, ...]:
+        """每轮从 PG 恢复全部已到期终态信号，不依赖 ReplayDataset 内存。"""
+        _require_utc(evaluation_as_of, "evaluation_as_of")
+        if not 1 <= limit <= 1000:
+            raise ValueError("评估恢复 limit 必须位于 1 到 1000")
+        async with self._session_factory() as session:
+            signal_ids = tuple(
+                await session.scalars(
+                    select(SignalRecord.id)
+                    .where(
+                        SignalRecord.evaluation_due_at <= evaluation_as_of,
+                        SignalRecord.status.in_(
+                            (
+                                SignalStatus.NOTIFIED,
+                                SignalStatus.SUPPRESSED,
+                                SignalStatus.INCONCLUSIVE,
+                            )
+                        ),
+                    )
+                    .order_by(SignalRecord.evaluation_due_at, SignalRecord.id)
+                    .limit(limit)
+                )
+            )
+        records: list[SignalOutcomeRecord] = []
+        for signal_id in signal_ids:
+            record = await self.evaluate(
+                signal_id=signal_id,
+                evaluation_as_of=evaluation_as_of,
+            )
+            if record is not None:
+                records.append(record)
+        return tuple(records)
 
 
 class _ReplayContextSource:
@@ -222,14 +302,21 @@ class _ReplayContextSource:
         )
 
 
-async def run_replay(request: ReplayRequest) -> ReplayReport:
+async def run_replay(
+    request: ReplayRequest,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    evidence_port: EvidencePort | None = None,
+) -> ReplayReport:
     """按事件时间推进回放，任何组件都只能读取当前 as_of 之前的数据。"""
     dataset = _load_dataset(request.dataset_path)
     if dataset.candidate_as_of != request.candidate_as_of:
         raise ValueError("ReplayRequest candidate_as_of 与夹具不一致")
 
-    engine, session_factory = create_session_factory(request.database_url)
-    evidence = SemanticaAdapter(
+    owned_engine = None
+    if session_factory is None:
+        owned_engine, session_factory = create_session_factory(request.database_url)
+    evidence = evidence_port or SemanticaAdapter(
         request.semantica_provenance_path,
         request.semantica_state_path,
     )
@@ -278,8 +365,12 @@ async def run_replay(request: ReplayRequest) -> ReplayReport:
                 rule_config=rule_config,
                 as_of=request.candidate_as_of,
             )
-            notification_count = int(result.status is SignalStatus.NOTIFIED)
-            suppressed_count = int(result.status is SignalStatus.SUPPRESSED)
+            notification_count = int(
+                result.result is not None and result.result.decision == "NOTIFY"
+            )
+            suppressed_count = int(
+                result.result is not None and result.result.decision == "SUPPRESS"
+            )
 
         outcomes: tuple[ReplayOutcome, ...] = ()
         if result is not None:
@@ -294,12 +385,18 @@ async def run_replay(request: ReplayRequest) -> ReplayReport:
                     and item.observed_at <= request.evaluation_as_of
                 )
                 await _persist_snapshots(session_factory, dataset, outcome_visible)
-                record = await EvaluationService(session_factory, dataset, evidence).evaluate(
+                post_decision = PostDecisionEvidenceService(session_factory, evidence)
+                record = await EvaluationService(
+                    session_factory,
+                    evidence,
+                    post_decision,
+                ).evaluate(
                     signal_id=result.signal_id,
                     evaluation_as_of=request.evaluation_as_of,
                 )
                 if record is not None:
-                    outcomes = (_outcome_report(record),)
+                    outbox = await _outbox_for_outcome(session_factory, record.id)
+                    outcomes = (_outcome_report(record, _required_outbox_ref(outbox)),)
 
         citation_correctness = await _citation_correctness(
             session_factory,
@@ -307,7 +404,13 @@ async def run_replay(request: ReplayRequest) -> ReplayReport:
             result.result if result is not None else None,
             as_of=request.candidate_as_of,
         )
-        calls = tuple(_provider_call_audit(item) for item in provider.calls)
+        call_requests = tuple(provider.calls)
+        if not call_requests and result is not None:
+            call_requests = await _persisted_provider_requests(
+                session_factory,
+                result.signal_id,
+            )
+        calls = tuple(_provider_call_audit(item) for item in call_requests)
         average_latency = (
             Decimal(str((request.candidate_as_of - features.latest_observed_at).total_seconds()))
             .quantize(_PERCENT_QUANTUM, rounding=ROUND_HALF_UP)
@@ -329,13 +432,14 @@ async def run_replay(request: ReplayRequest) -> ReplayReport:
             duplicate_definition=_DUPLICATE_DEFINITION,
             citation_correctness_pct=citation_correctness,
             average_latency_seconds=average_latency,
-            fake_provider_call_count=len(provider.calls),
+            fake_provider_call_count=len(calls),
             fake_provider_calls=calls,
             evaluated_outcome_count=len(outcomes),
             outcomes=outcomes,
         )
     finally:
-        await engine.dispose()
+        if owned_engine is not None:
+            await owned_engine.dispose()
 
 
 def _load_dataset(path: Path) -> ReplayDataset:
@@ -367,6 +471,7 @@ def _market_snapshot(snapshot: ReplaySnapshot, instrument: str) -> MarketSnapsho
         open_interest=snapshot.open_interest,
         funding_rate=snapshot.funding_rate,
         price_observed_at=snapshot.observed_at,
+        volume_observed_at=snapshot.observed_at,
         open_interest_observed_at=snapshot.observed_at,
         funding_observed_at=snapshot.observed_at,
         collection_slot_at=snapshot.collection_slot_at,
@@ -415,7 +520,7 @@ async def _persist_snapshots(
 
 async def _citation_correctness(
     session_factory: async_sessionmaker[AsyncSession],
-    evidence: SemanticaAdapter,
+    evidence: EvidencePort,
     investigation_result: InvestigationResult | None,
     *,
     as_of: datetime,
@@ -526,18 +631,58 @@ def _percentage_change(latest: Decimal, first: Decimal) -> Decimal:
     )
 
 
-def _outcome_report(record: SignalOutcomeRecord) -> ReplayOutcome:
+def _outcome_report(record: SignalOutcomeRecord, evidence_ref: EvidenceRef) -> ReplayOutcome:
     """从持久化快照恢复报告 Decimal，避免二进制浮点再次舍入。"""
     return ReplayOutcome(
         evaluation_due_at=record.evaluation_window_end,
         evaluated_at=record.evaluated_at,
-        evidence_ref=str(
-            cast(Mapping[str, object], record.snapshot["outcome_evidence_ref"])["entity_id"]
-        ),
+        evidence_ref=evidence_ref.entity_id,
         direction=cast(Literal["UP", "DOWN", "FLAT"], record.direction),
         realized_return_pct=Decimal(str(record.snapshot["realized_return_pct"])),
         max_abs_move_pct=Decimal(str(record.snapshot["max_abs_move_pct"])),
     )
+
+
+async def _outbox_for_outcome(
+    session_factory: async_sessionmaker[AsyncSession],
+    outcome_id: UUID,
+) -> PostDecisionEvidenceOutboxRecord:
+    """读取 Outcome 对应的唯一 outbox，供确定性报告恢复 EvidenceRef。"""
+    async with session_factory() as session:
+        row = await PostDecisionEvidenceOutboxRepository(
+            session
+        ).find_by_aggregate("OUTCOME", outcome_id)
+    if row is None:
+        raise RuntimeError("Outcome 缺少事后证据 outbox")
+    return row
+
+
+def _required_outbox_ref(row: PostDecisionEvidenceOutboxRecord) -> EvidenceRef:
+    """回放完成报告只接受已真正落入 Semantica 的 Outcome 引用。"""
+    if row.status != "RECORDED" or not isinstance(row.evidence_ref, dict):
+        raise RuntimeError("Outcome 证据仍处于 PENDING")
+    return EvidenceRef(
+        entity_id=str(row.evidence_ref["entity_id"]),
+        kind=EvidenceKind(str(row.evidence_ref["kind"])),
+        occurred_at=datetime.fromisoformat(str(row.evidence_ref["occurred_at"])),
+        content_hash=str(row.evidence_ref["content_hash"]),
+    )
+
+
+async def _persisted_provider_requests(
+    session_factory: async_sessionmaker[AsyncSession],
+    signal_id: UUID,
+) -> tuple[InvestigationRequest, ...]:
+    """终态幂等重放从不可变 attempt 快照恢复首次真实模型调用审计。"""
+    async with session_factory() as session:
+        attempt = await session.scalar(
+            select(InvestigationAttemptRecord).where(
+                InvestigationAttemptRecord.signal_id == signal_id
+            )
+        )
+    if attempt is None or attempt.model_request_snapshot is None:
+        return ()
+    return (InvestigationRequest.model_validate(attempt.model_request_snapshot),)
 
 
 def _validate_evaluation_price_window(
@@ -572,6 +717,50 @@ def _evidence_ref_from_record(record: EvidenceRefRecord) -> EvidenceRef:
     )
 
 
+def _validate_candidate_binding(
+    signal: SignalRecord,
+    candidate_record: EvidenceRefRecord,
+    attempt: InvestigationAttemptRecord,
+) -> None:
+    """锁定 Outcome 的 signal/instrument/rule/window 与调查 Candidate 完全一致。"""
+    entries = attempt.evidence_plan.get("entries")
+    if not isinstance(entries, list):
+        raise RuntimeError("EVALUATION_CANDIDATE_BINDING_INVALID")
+    candidates = [
+        item
+        for item in entries
+        if isinstance(item, dict) and item.get("kind") == "SignalCandidate"
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError("EVALUATION_CANDIDATE_BINDING_INVALID")
+    entry = candidates[0]
+    ref = entry.get("ref")
+    domain = entry.get("domain")
+    metadata = domain.get("metadata") if isinstance(domain, dict) else None
+    candidate = metadata.get("candidate") if isinstance(metadata, dict) else None
+    expected = {
+        "instrument": signal.instrument,
+        "rule_version": signal.rule_version,
+        "window_start": signal.window_start.isoformat(),
+        "window_end": signal.window_end.isoformat(),
+        "idempotency_key": signal.idempotency_key,
+    }
+    actual_ref = {
+        "entity_id": candidate_record.entity_id,
+        "kind": candidate_record.evidence_kind,
+        "occurred_at": candidate_record.occurred_at.isoformat(),
+        "content_hash": candidate_record.content_hash,
+    }
+    if not isinstance(candidate, dict) or any(
+        candidate.get(name) != value for name, value in expected.items()
+    ):
+        raise RuntimeError("EVALUATION_CANDIDATE_BINDING_INVALID")
+    if not isinstance(ref, dict) or any(
+        str(ref.get(name)) != value for name, value in actual_ref.items()
+    ):
+        raise RuntimeError("EVALUATION_CANDIDATE_BINDING_INVALID")
+
+
 def _evidence_observation(row: MarketObservationRecord) -> EvidenceObservation:
     """按调查链既有规范编码实际参与 Outcome 计算的价格观察。"""
     payload = _observation_payload(row)
@@ -582,6 +771,42 @@ def _evidence_observation(row: MarketObservationRecord) -> EvidenceObservation:
         content_hash=_content_hash(payload),
         metadata=payload,
     )
+
+
+def _outcome_outbox_payload(
+    outcome: EvidenceOutcome,
+    candidate_ref: EvidenceRef,
+    observations: Sequence[EvidenceObservation],
+) -> dict[str, JsonValue]:
+    """把 Outcome 与全部实际计算输入固化成可重启重放的不可变 JSONB。"""
+    return {
+        "version": 1,
+        "aggregate_kind": "OUTCOME",
+        "candidate_ref": _ref_payload(candidate_ref),
+        "observations": [
+            {
+                "external_id": item.external_id,
+                "observed_at": item.observed_at.isoformat(),
+                "source": item.source,
+                "content_hash": item.content_hash,
+                "metadata": dict(item.metadata),
+            }
+            for item in observations
+        ],
+        "outcome": {
+            "external_id": outcome.external_id,
+            "outcome_id": outcome.outcome_id,
+            "signal_id": outcome.signal_id,
+            "evaluated_at": outcome.evaluated_at.isoformat(),
+            "evaluation_due_at": outcome.evaluation_due_at.isoformat(),
+            "direction": outcome.direction,
+            "realized_return_pct": str(outcome.realized_return_pct),
+            "max_abs_move_pct": str(outcome.max_abs_move_pct),
+            "evaluation_version": outcome.evaluation_version,
+            "content_hash": outcome.content_hash,
+            "metadata": dict(outcome.metadata),
+        },
+    }
 
 
 def _observation_payload(row: MarketObservationRecord) -> dict[str, JsonValue]:
@@ -627,6 +852,14 @@ def _json_compatible(value: object) -> JsonValue:
     if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
         return [_json_compatible(item) for item in value]
     raise TypeError(f"不能规范为 JSON 的类型：{type(value).__name__}")
+
+
+def _require_utc(value: datetime, field_name: str) -> None:
+    """实时评估边界必须使用 UTC，避免本地时区改变 due 语义。"""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} 必须包含 UTC 时区")
+    if value.utcoffset() != timedelta(0):
+        raise ValueError(f"{field_name} 必须使用 UTC")
 
 
 def _ref_payload(ref: EvidenceRef) -> dict[str, JsonValue]:

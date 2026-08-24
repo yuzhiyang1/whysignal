@@ -1,10 +1,12 @@
 """WhySignal 的 PostgreSQL 关系模型。"""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     Float,
@@ -22,6 +24,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from whysignal.persistence.base import Base
 from whysignal.signals.models import InvestigationPhase, NotificationChannel, SignalStatus
+
+
+def _evaluation_due_default(context: Any) -> datetime:
+    """让 ORM/Core 新信号默认采用 v0.1 固定的 25 分钟评估窗口。"""
+    parameters = context.get_current_parameters()
+    return cast(datetime, parameters["window_end"]) + timedelta(minutes=25)
 
 
 class MarketObservationRecord(Base):
@@ -126,6 +134,9 @@ class SignalRecord(Base):
     rule_version: Mapped[str] = mapped_column(String(128), nullable=False)
     window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evaluation_due_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_evaluation_due_default
+    )
     status: Mapped[SignalStatus] = mapped_column(
         String(32), nullable=False, default=SignalStatus.CANDIDATE
     )
@@ -329,6 +340,70 @@ class SignalOutcomeRecord(Base):
     realized_return_pct: Mapped[float] = mapped_column(Float, nullable=False)
     max_abs_move_pct: Mapped[float] = mapped_column(Float, nullable=False)
     snapshot: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PostDecisionEvidenceOutboxRecord(Base):
+    """Outcome 或 UserFeedback 写入 Semantica 的可恢复不可变意图。"""
+
+    __tablename__ = "post_decision_evidence_outbox"
+    __table_args__ = (
+        UniqueConstraint(
+            "aggregate_kind",
+            "aggregate_id",
+            name="uq_post_decision_outbox_aggregate",
+        ),
+        CheckConstraint(
+            "aggregate_kind IN ('OUTCOME', 'USER_FEEDBACK')",
+            name="ck_post_decision_outbox_kind",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RECORDED')",
+            name="ck_post_decision_outbox_status",
+        ),
+        CheckConstraint(
+            "lease_epoch >= 0",
+            name="ck_post_decision_outbox_lease_epoch",
+        ),
+        CheckConstraint(
+            "(lease_owner IS NULL) = (lease_expires_at IS NULL)",
+            name="ck_post_decision_outbox_lease_pair",
+        ),
+        Index(
+            "ix_post_decision_outbox_pending",
+            "status",
+            "created_at",
+            "id",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    signal_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("signals.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    aggregate_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    aggregate_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="PENDING")
+    payload: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    evidence_ref: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_epoch: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error_type: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

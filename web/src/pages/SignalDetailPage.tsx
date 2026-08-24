@@ -127,6 +127,15 @@ export default function SignalDetailPage() {
         <ul>{signal.next_conditions.map((condition) => <li key={condition}>{condition}</li>)}</ul>
       </section>
 
+      {signal.outcome && (
+        <section className="claim-section claim-section--facts" aria-label="事后结果">
+          <h2>事后结果</h2>
+          <p>实际方向：{signal.outcome.direction}</p>
+          <p>窗口收益变动：{signal.outcome.realized_return_pct}% · 最大绝对波动：{signal.outcome.max_abs_move_pct}%</p>
+          <p>证据状态：{signal.outcome.evidence_status === 'RECORDED' ? '已记录' : '恢复中'}</p>
+        </section>
+      )}
+
       <button className="evidence-toggle" type="button" aria-expanded={evidenceExpanded} onClick={() => setEvidenceExpanded((value) => !value)}>
         {evidenceExpanded ? '收起证据时间线' : '展开证据时间线'}
       </button>

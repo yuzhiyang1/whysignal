@@ -187,18 +187,31 @@ def _extract_record(payload: object, endpoint: str) -> Mapping[str, object]:
 
 
 def _decimal(record: Mapping[str, object], field_name: str, endpoint: str) -> Decimal:
-    """把 OKX 字符串数值无损转为 Decimal，拒绝缺失和非法值。"""
+    """把 OKX 字符串无损转为 Decimal，并在 live 边界收紧有限性和业务域。"""
     value = record.get(field_name)
     if not isinstance(value, str) or not value.strip():
         raise OkxPayloadError(
             f"OKX 响应缺少数值字段 {field_name}", category="OKX_PAYLOAD_INVALID", endpoint=endpoint
         )
     try:
-        return Decimal(value)
+        parsed = Decimal(value)
     except InvalidOperation as error:
         raise OkxPayloadError(
             f"OKX 数值字段 {field_name} 非法", category="OKX_PAYLOAD_INVALID", endpoint=endpoint
         ) from error
+    if not parsed.is_finite():
+        raise OkxPayloadError(
+            f"OKX 数值字段 {field_name} 必须是有限 Decimal",
+            category="OKX_NUMERIC_DOMAIN_ERROR",
+            endpoint=endpoint,
+        )
+    if field_name in {"last", "vol24h", "oi"} and parsed <= 0:
+        raise OkxPayloadError(
+            f"OKX 数值字段 {field_name} 必须为正数",
+            category="OKX_NUMERIC_DOMAIN_ERROR",
+            endpoint=endpoint,
+        )
+    return parsed
 
 
 def _timestamp(record: Mapping[str, object], endpoint: str) -> datetime:

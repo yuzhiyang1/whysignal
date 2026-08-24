@@ -1,3 +1,4 @@
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -57,3 +58,16 @@ async def test_lost_lease_preflight_never_invokes_external_operation(
         )
 
     assert calls == 0
+
+
+def test_candidate_local_lock_strategy_has_fixed_memory_bound() -> None:
+    """候选历史无限增长时，本地串行化锁数量仍必须保持固定上限。"""
+    service = object.__new__(SignalInvestigationService)
+    service._candidate_locks = tuple(asyncio.Lock() for _ in range(64))
+
+    selected = {
+        id(service._candidate_lock_for(f"candidate-{index}"))
+        for index in range(10_000)
+    }
+
+    assert len(selected) <= 64

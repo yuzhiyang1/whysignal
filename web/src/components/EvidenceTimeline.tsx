@@ -6,6 +6,8 @@ const kindLabels: Record<SignalEvidenceResponse['references'][number]['kind'], s
   RuleCondition: '规则条件',
   SignalCandidate: '信号候选',
   AgentDecision: 'Agent decision',
+  Outcome: '事后结果',
+  UserFeedback: '用户反馈',
 }
 
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
@@ -45,6 +47,12 @@ export default function EvidenceTimeline({
               <p>派生公式：{reference.formula_version ?? '无派生公式'}</p>
               {reference.rule_version && <p>规则版本：{reference.rule_version}</p>}
               {reference.agent_decision && <p>Agent decision：{reference.agent_decision}</p>}
+              {reference.kind === 'Outcome' && (
+                <p>实际方向：{String(reference.metadata.direction ?? '未知')} · 收益变动：{String(reference.metadata.realized_return_pct ?? '未知')}%</p>
+              )}
+              {reference.kind === 'UserFeedback' && (
+                <p>反馈：{String(reference.metadata.feedback_type ?? '未知')} · {String(reference.metadata.comment ?? '未填写评论')}</p>
+              )}
               <time dateTime={reference.occurred_at}>{dateFormatter.format(new Date(reference.occurred_at))}</time>
               <code title={reference.entity_id}>{reference.entity_id}</code>
               <p className="hash">SHA-256 {reference.content_hash.slice(0, 12)}…</p>

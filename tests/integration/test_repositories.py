@@ -37,6 +37,7 @@ from whysignal.signals.models import (
     SuccessfulNotification,
 )
 from whysignal.signals.service import SignalInvestigationService
+from whysignal.worker.jobs import TransactionalMarketObservationWriter
 
 
 @pytest_asyncio.fixture
@@ -445,16 +446,15 @@ async def test_collector_persists_endpoint_not_applicable_gap_without_masking_fa
 ) -> None:
     """无端点的本地完整性失败必须写 gap，且对调用方保持原分类异常。"""
     cycle_started_at = datetime(2026, 8, 24, 2, 10, tzinfo=UTC)
+    collector = MarketCollector(
+        StaticMarketDataPort(snapshot),
+        TransactionalMarketObservationWriter(session_factory),
+        clock=lambda: cycle_started_at,
+        **collector_kwargs,
+    )
+    with pytest.raises(MarketCollectionFailed) as raised:
+        await collector.collect(cycle_started_at)
     async with session_factory() as session:
-        collector = MarketCollector(
-            StaticMarketDataPort(snapshot),
-            MarketObservationRepository(session),
-            clock=lambda: cycle_started_at,
-            **collector_kwargs,
-        )
-        with pytest.raises(MarketCollectionFailed) as raised:
-            await collector.collect(cycle_started_at)
-        await session.commit()
         gaps = list(
             await session.scalars(
                 select(MarketObservationRecord).where(

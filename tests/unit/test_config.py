@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from whysignal.config import Settings
+from whysignal.config import Settings, validate_feishu_webhook_url
 
 _TEST_CURSOR_SECRET = "test-only-cursor-secret-with-at-least-32-bytes"
 
@@ -32,6 +32,28 @@ def test_settings_rejects_non_https_or_non_feishu_webhook() -> None:
             cursor_secret=_TEST_CURSOR_SECRET,
             feishu_webhook_url="http://127.0.0.1/internal",
         )
+
+
+@pytest.mark.parametrize(
+    "webhook_url",
+    [
+        "https://open.feishu.cn/open-apis/bot/v2/hook/",
+        "https://open.feishu.cn/open-apis/bot/v2/hook/token/extra",
+        "https://open.feishu.cn:444/open-apis/bot/v2/hook/token",
+        "https://open.larksuite.com/open-apis/bot/v2/hook/token%2Fextra",
+        "https://open.feishu.cn/open-apis/bot/v2/hook/中文token",
+    ],
+)
+def test_configured_feishu_webhook_requires_one_nonempty_token_and_default_port(
+    webhook_url: str,
+) -> None:
+    """配置后的飞书地址只能是官方域名、默认 443 和唯一非空 token 段。"""
+    with pytest.raises(ValueError, match="飞书官方固定 HTTPS webhook URL"):
+        validate_feishu_webhook_url(webhook_url)
+
+    validate_feishu_webhook_url(
+        "https://open.feishu.cn:443/open-apis/bot/v2/hook/fixed-token_123"
+    )
 
 
 def test_settings_requires_explicit_cursor_signing_secret(

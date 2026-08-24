@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -30,7 +30,11 @@ from whysignal.evidence.models import (
 )
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.main import create_app
-from whysignal.persistence.models import SignalRecord
+from whysignal.persistence.models import (
+    PostDecisionEvidenceOutboxRecord,
+    SignalRecord,
+    UserFeedbackRecord,
+)
 
 _TEST_CURSOR_SECRET = "test-only-cursor-secret-with-at-least-32-bytes"
 _OLD_PUBLIC_CURSOR_SECRET = "whysignal-demo-cursor-secret-change-me"
@@ -421,6 +425,70 @@ class StaticEvidenceReader:
 
 
 @pytest.mark.asyncio
+async def test_recorded_post_decision_row_without_ref_fails_closed(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """RECORDED outbox 若缺少稳定引用，依据 API 不能静默忽略该损坏 root。"""
+    as_of = datetime(2026, 8, 24, 10, 16, tzinfo=UTC)
+    decision_ref = EvidenceRef(
+        entity_id=f"whysignal:agentdecision:{'3' * 64}",
+        kind=EvidenceKind.AGENT_DECISION,
+        occurred_at=as_of,
+        content_hash="4" * 64,
+    )
+    lineage = EvidenceLineage(
+        root_ref=decision_ref,
+        refs=(decision_ref,),
+        relations=(),
+    )
+    async with session_factory() as session, session.begin():
+        signal = SignalRecord(
+            idempotency_key="3" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=30),
+            window_end=as_of,
+            status="NOTIFIED",
+            summary="包含损坏事后依据的信号",
+            score=0.8,
+            snapshot={
+                "decision_ref": {
+                    "entity_id": decision_ref.entity_id,
+                    "kind": decision_ref.kind.value,
+                    "occurred_at": decision_ref.occurred_at.isoformat(),
+                    "content_hash": decision_ref.content_hash,
+                }
+            },
+        )
+        session.add(signal)
+        await session.flush()
+        session.add(
+            PostDecisionEvidenceOutboxRecord(
+                signal_id=signal.id,
+                aggregate_kind="USER_FEEDBACK",
+                aggregate_id=signal.id,
+                status="RECORDED",
+                payload={},
+                evidence_ref=None,
+            )
+        )
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(
+            session_factory=session_factory,
+            evidence_port=StaticEvidenceReader(lineage),  # type: ignore[arg-type]
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/api/signals/{signal.id}/evidence")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EVIDENCE_INTEGRITY_FAILED"
+
+
+@pytest.mark.asyncio
 async def test_evidence_integrity_failure_is_closed_without_lineage_leak(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -592,7 +660,14 @@ async def test_feedback_is_idempotent_but_rejects_same_key_with_different_payloa
             status="NOTIFIED",
             summary="等待反馈的信号",
             score=0.75,
-            snapshot={},
+            snapshot={
+                "decision_ref": {
+                    "entity_id": f"whysignal:agentdecision:{'1' * 64}",
+                    "kind": "AgentDecision",
+                    "occurred_at": as_of.isoformat(),
+                    "content_hash": "2" * 64,
+                }
+            },
         )
         session.add(signal)
         await session.commit()
@@ -617,19 +692,72 @@ async def test_feedback_is_idempotent_but_rejects_same_key_with_different_payloa
             f"/api/signals/{signal_id}/feedback",
             json={"feedback_type": "VALUABLE", "comment": "改成另一条评价"},
         )
+    async with session_factory() as session:
+        feedback_count = await session.scalar(
+            select(func.count()).select_from(UserFeedbackRecord)
+        )
+        outbox_count = await session.scalar(
+            select(func.count()).select_from(PostDecisionEvidenceOutboxRecord)
+        )
 
     assert first.status_code == 201
     assert retry.status_code == 200
     assert retry.json()["id"] == first.json()["id"]
     assert conflict.status_code == 409
     assert conflict.json()["detail"]["code"] == "FEEDBACK_IDEMPOTENCY_CONFLICT"
+    assert feedback_count == 1
+    assert outbox_count == 1
 
 
 @pytest.mark.asyncio
-async def test_api_errors_are_stably_classified_and_replay_is_not_exposed(
+async def test_feedback_without_agent_decision_creates_no_unrecoverable_fact(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """404、422 使用固定错误码，Task 7 不提前暴露 replay 占位路由。"""
+    """反馈必须挂接真实 AgentDecision；未完成调查时不得留下永久 pending outbox。"""
+    as_of = datetime(2026, 8, 24, 10, 35, tzinfo=UTC)
+    async with session_factory() as session, session.begin():
+        signal = SignalRecord(
+            idempotency_key="e" * 64,
+            instrument="BTC-USDT-SWAP",
+            rule_version="short_crowding.v1",
+            window_start=as_of - timedelta(minutes=30),
+            window_end=as_of,
+            status="INVESTIGATING",
+            summary="尚未形成决定",
+            score=0.5,
+            snapshot={},
+        )
+        session.add(signal)
+    app = create_app(
+        _test_settings(),
+        dependencies=AppDependencies(session_factory=session_factory),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/signals/{signal.id}/feedback",
+            json={"feedback_type": "NOISE", "comment": "尚无决定可评价"},
+        )
+
+    async with session_factory() as session:
+        feedback_count = await session.scalar(
+            select(func.count()).select_from(UserFeedbackRecord)
+        )
+        outbox_count = await session.scalar(
+            select(func.count()).select_from(PostDecisionEvidenceOutboxRecord)
+        )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "FEEDBACK_DECISION_NOT_READY"
+    assert feedback_count == 0
+    assert outbox_count == 0
+
+
+@pytest.mark.asyncio
+async def test_api_errors_are_stable_and_replay_rejects_all_injected_inputs(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """受限 replay 不接受路径、URL、标的或证据位置等调用方参数。"""
     app = create_app(
         _test_settings(),
         dependencies=AppDependencies(session_factory=session_factory),
@@ -641,6 +769,20 @@ async def test_api_errors_are_stably_classified_and_replay_is_not_exposed(
         invalid_id = await client.get("/api/signals/not-a-uuid")
         invalid_cursor = await client.get("/api/signals", params={"cursor": "not-base64!"})
         replay = await client.post("/api/replays", json={})
+        query_injected = await client.post(
+            "/api/replays",
+            params={"database_url": "postgresql://attacker.invalid/db"},
+            json={},
+        )
+        injected = [
+            await client.post("/api/replays", json={name: value})
+            for name, value in (
+                ("dataset_path", "C:/secret/demo.json"),
+                ("database_url", "postgresql://attacker.invalid/db"),
+                ("semantica_provenance_path", "C:/secret/evidence.db"),
+                ("instrument", "ETH-USDT-SWAP"),
+            )
+        ]
 
     assert missing.status_code == 404
     assert missing.json()["detail"]["code"] == "SIGNAL_NOT_FOUND"
@@ -648,7 +790,18 @@ async def test_api_errors_are_stably_classified_and_replay_is_not_exposed(
     assert invalid_id.json()["detail"]["code"] == "VALIDATION_ERROR"
     assert invalid_cursor.status_code == 422
     assert invalid_cursor.json()["detail"]["code"] == "INVALID_CURSOR"
-    assert replay.status_code == 404
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "REPLAY_NOT_READY"
+    assert query_injected.status_code == 422
+    assert query_injected.json()["detail"]["code"] == "VALIDATION_ERROR"
+    assert "attacker.invalid" not in query_injected.text
+    assert all(item.status_code == 422 for item in injected)
+    assert all(item.json()["detail"]["code"] == "VALIDATION_ERROR" for item in injected)
+    assert not any(
+        secret in item.text
+        for item in injected
+        for secret in ("C:/secret", "attacker.invalid", "ETH-USDT-SWAP")
+    )
 
 
 @pytest.mark.asyncio

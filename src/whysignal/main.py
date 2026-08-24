@@ -16,8 +16,10 @@ from fastapi.responses import JSONResponse
 from whysignal.agent.fake_provider import FakeInvestigationProvider
 from whysignal.api.dependencies import AppDependencies
 from whysignal.api.health import router as health_router
+from whysignal.api.replays import router as replays_router
 from whysignal.api.signals import router as signals_router
 from whysignal.config import Settings
+from whysignal.evidence.post_decision import PostDecisionEvidenceService
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
 from whysignal.features.engine import FeatureEngine
 from whysignal.market.collector import MarketCollector
@@ -26,7 +28,7 @@ from whysignal.notifications.feishu_webhook import FeishuWebhookClient
 from whysignal.notifications.service import NotificationService
 from whysignal.persistence.session import create_session_factory
 from whysignal.replay.models import ReplayDataset, ReplayReport, ReplayRequest
-from whysignal.replay.service import run_replay
+from whysignal.replay.service import EvaluationService, run_replay
 from whysignal.rules.models import ShortCrowdingConfig
 from whysignal.signals.service import SignalInvestigationService
 from whysignal.worker.jobs import ObservationJob, TransactionalMarketObservationWriter
@@ -94,6 +96,7 @@ def create_app(
 
     app.include_router(health_router)
     app.include_router(signals_router)
+    app.include_router(replays_router)
     return app
 
 
@@ -131,6 +134,8 @@ async def _build_runtime_dependencies(settings: Settings) -> AppDependencies:
             web_base_url=settings.web_base_url,
         )
         rule_config = _default_rule_config()
+        post_decision = PostDecisionEvidenceService(session_factory, evidence)
+        evaluation = EvaluationService(session_factory, evidence, post_decision)
         job = ObservationJob(
             session_factory=session_factory,
             collector=MarketCollector(
@@ -142,6 +147,8 @@ async def _build_runtime_dependencies(settings: Settings) -> AppDependencies:
             rule_config=rule_config,
             investigation_service=investigation,
             notification_service=notification,
+            evaluation_service=evaluation,
+            post_decision_service=post_decision,
         )
         scheduler = ObservationScheduler(job, evidence)
     except BaseException:

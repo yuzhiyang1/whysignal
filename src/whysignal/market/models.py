@@ -49,6 +49,7 @@ class MarketSnapshot:
     open_interest_observed_at: datetime
     funding_observed_at: datetime
     collection_slot_at: datetime | None = None
+    volume_observed_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """拒绝非唯一标的和非 UTC 时间，避免后续新鲜度计算失真。"""
@@ -56,6 +57,7 @@ class MarketSnapshot:
             raise ValueError("WhySignal v0.1 只支持 BTC-USDT-SWAP")
         for field_name, value in (
             ("price_observed_at", self.price_observed_at),
+            ("volume_observed_at", self.volume_observed_at or self.price_observed_at),
             ("open_interest_observed_at", self.open_interest_observed_at),
             ("funding_observed_at", self.funding_observed_at),
         ):
@@ -76,13 +78,18 @@ class MarketSnapshot:
             if value is None
         )
 
-    def timestamps(self) -> tuple[datetime, datetime, datetime]:
-        """返回三个端点数据时间，用于同周期偏差与陈旧检查。"""
+    def timestamps(self) -> tuple[datetime, datetime, datetime, datetime]:
+        """返回四个组件的数据时间，用于原子快照 cutoff、偏差与陈旧检查。"""
         return (
             self.price_observed_at,
+            self.volume_observed_at or self.price_observed_at,
             self.open_interest_observed_at,
             self.funding_observed_at,
         )
+
+    def data_available_at(self) -> datetime:
+        """返回本次原子快照四组件全部可见的稳定事件时间 cutoff。"""
+        return max(self.timestamps())
 
 
 def _require_utc(value: datetime, field_name: str) -> None:

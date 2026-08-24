@@ -22,6 +22,7 @@ from whysignal.evidence.models import (
     EvidenceRelationType,
     EvidenceRuleCondition,
     EvidenceSignalCandidate,
+    EvidenceUserFeedback,
     ExportFormat,
 )
 from whysignal.evidence.semantica_adapter import SemanticaAdapter
@@ -413,6 +414,44 @@ def test_outcome_source_tamper_fails_integrity_and_idempotent_retry(
     assert integrity.valid is False
     with pytest.raises(RuntimeError, match="完整性校验失败"):
         restarted.record_outcome(outcome, candidate_ref, observation_refs)
+
+
+def test_user_feedback_survives_restart_as_post_decision_root(tmp_path: Path) -> None:
+    """UserFeedback 必须以 AgentDecision 为父实体并保留真实业务 metadata。"""
+    provenance_path = tmp_path / "provenance.db"
+    state_path = tmp_path / "agent-state"
+    adapter = SemanticaAdapter(provenance_path, state_path)
+    observation_ref = adapter.record_observation(_observation())
+    feature_ref = adapter.record_derivation(_feature(), [observation_ref])
+    decision_ref = adapter.record_decision(
+        _decision(),
+        [feature_ref, observation_ref],
+    )
+    feedback = EvidenceUserFeedback(
+        external_id="user-feedback:feedback-business-id",
+        feedback_id="feedback-business-id",
+        signal_id="signal-business-id",
+        submitted_at=datetime(2026, 8, 24, 0, 10, tzinfo=UTC),
+        feedback_type="EXPLANATION_ERROR",
+        comment="反向证据解释不充分",
+        content_hash=sha256(b"feedback-business-id").hexdigest(),
+        metadata={"rule_version": "oi_investigation.v1"},
+    )
+    feedback_ref = adapter.record_feedback(feedback, decision_ref)
+    del adapter
+
+    restarted = SemanticaAdapter(provenance_path, state_path)
+    lineage = restarted.get_lineage(feedback_ref)
+    entry = next(item for item in lineage.entries if item.ref == feedback_ref)
+
+    assert feedback_ref.kind is EvidenceKind.USER_FEEDBACK
+    assert lineage.related_ids(EvidenceRelationType.WAS_DERIVED_FROM) == (
+        decision_ref.entity_id,
+    )
+    assert entry.metadata["feedback_type"] == "EXPLANATION_ERROR"
+    assert entry.metadata["comment"] == "反向证据解释不充分"
+    assert restarted.verify_integrity(feedback_ref).valid is True
+    assert restarted.record_feedback(feedback, decision_ref) == feedback_ref
 
 
 def _record_outcome_graph(

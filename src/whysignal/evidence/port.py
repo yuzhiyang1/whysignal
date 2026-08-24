@@ -13,6 +13,7 @@ from whysignal.evidence.models import (
     EvidenceRef,
     EvidenceRuleCondition,
     EvidenceSignalCandidate,
+    EvidenceUserFeedback,
     ExportFormat,
     IntegrityResult,
 )
@@ -66,6 +67,14 @@ class EvidencePort(Protocol):
         observation_refs: Sequence[EvidenceRef],
     ) -> EvidenceRef:
         """持久化由 Candidate 与到期后实际计算窗口派生的 Outcome。"""
+        ...
+
+    def record_feedback(
+        self,
+        feedback: EvidenceUserFeedback,
+        decision_ref: EvidenceRef,
+    ) -> EvidenceRef:
+        """持久化由 AgentDecision 派生的用户反馈。"""
         ...
 
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:

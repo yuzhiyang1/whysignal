@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
+from threading import RLock
 from typing import Any, cast
 from uuid import uuid4
 
@@ -32,6 +34,7 @@ from whysignal.evidence.models import (
     EvidenceRelation,
     EvidenceRuleCondition,
     EvidenceSignalCandidate,
+    EvidenceUserFeedback,
     ExportFormat,
     IntegrityResult,
     JsonObject,
@@ -54,6 +57,18 @@ _DECISION_STATE_RESERVED_KEYS = frozenset(
         "used_refs",
     }
 )
+def _serialized[**Parameters, Return](
+    method: Callable[Parameters, Return],
+) -> Callable[Parameters, Return]:
+    """把单个 adapter 的 Semantica/flush 访问收敛到同一把可重入锁。"""
+
+    @wraps(method)
+    def wrapper(*args: Parameters.args, **kwargs: Parameters.kwargs) -> Return:
+        adapter = cast("SemanticaAdapter", args[0])
+        with adapter._operation_lock:
+            return method(*args, **kwargs)
+
+    return wrapper
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +85,7 @@ class SemanticaAdapter:
     """以稳定领域对象封装 Semantica 的 SQLite provenance 能力。"""
 
     def __init__(self, provenance_path: Path, state_path: Path) -> None:
+        self._operation_lock = RLock()
         self._provenance_path = provenance_path
         self._state_path = state_path
         provenance_path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,6 +96,7 @@ class SemanticaAdapter:
         if (state_path / "CURRENT").exists():
             self._load_decision_state()
 
+    @_serialized
     def record_observation(self, observation: EvidenceObservation) -> EvidenceRef:
         """用确定性外部 ID 将 Observation 写入固定 SQLite 文件。"""
         ref = make_evidence_ref(
@@ -115,6 +132,7 @@ class SemanticaAdapter:
             raise RuntimeError(f"Semantica 未能持久化 Observation：{ref.entity_id}")
         return ref
 
+    @_serialized
     def record_derivation(
         self,
         feature: EvidenceFeature,
@@ -168,6 +186,7 @@ class SemanticaAdapter:
             raise RuntimeError(f"Semantica 未能持久化 DerivedFeature：{ref.entity_id}")
         return ref
 
+    @_serialized
     def record_rule_condition(
         self,
         condition: EvidenceRuleCondition,
@@ -217,6 +236,7 @@ class SemanticaAdapter:
             raise RuntimeError(f"Semantica 未能持久化 RuleCondition：{ref.entity_id}")
         return ref
 
+    @_serialized
     def record_candidate(
         self,
         candidate: EvidenceSignalCandidate,
@@ -270,6 +290,7 @@ class SemanticaAdapter:
             raise RuntimeError(f"Semantica 未能持久化 SignalCandidate：{ref.entity_id}")
         return ref
 
+    @_serialized
     def record_decision(
         self,
         decision: EvidenceDecision,
@@ -385,6 +406,7 @@ class SemanticaAdapter:
         self._clear_decision_intent(ref)
         return ref
 
+    @_serialized
     def record_outcome(
         self,
         outcome: EvidenceOutcome,
@@ -465,6 +487,75 @@ class SemanticaAdapter:
             raise RuntimeError(f"Semantica 未能持久化 Outcome：{ref.entity_id}")
         return ref
 
+    @_serialized
+    def record_feedback(
+        self,
+        feedback: EvidenceUserFeedback,
+        decision_ref: EvidenceRef,
+    ) -> EvidenceRef:
+        """持久化 UserFeedback，并把其唯一父实体固定为 AgentDecision。"""
+        if decision_ref.kind is not EvidenceKind.AGENT_DECISION:
+            raise ValueError("UserFeedback 的父实体必须是 AgentDecision")
+        self._require_existing_refs([decision_ref])
+        ref = make_evidence_ref(
+            EvidenceKind.USER_FEEDBACK,
+            feedback.external_id,
+            feedback.submitted_at,
+            feedback.content_hash,
+        )
+        mapping = self._map_provenance(
+            EvidenceKind.USER_FEEDBACK,
+            [decision_ref],
+            ref,
+            parent_ref=decision_ref,
+        )
+        payload = dict(feedback.metadata)
+        payload.update(
+            {
+                "feedback_id": feedback.feedback_id,
+                "signal_id": feedback.signal_id,
+                "feedback_type": feedback.feedback_type,
+                "comment": feedback.comment,
+            }
+        )
+        metadata = self._metadata(
+            feedback.external_id,
+            feedback.submitted_at,
+            feedback.content_hash,
+            feedback.instrument,
+            payload,
+        )
+        metadata["feedback_type"] = feedback.feedback_type
+        source = _source_with_hash(
+            "whysignal:user-feedback",
+            feedback.content_hash,
+            metadata,
+        )
+        if self._has_idempotent_entry(
+            ref,
+            metadata,
+            source,
+            [decision_ref],
+            parent_ref=decision_ref,
+        ):
+            return ref
+        entry = self._provenance.track_entity(
+            entity_id=ref.entity_id,
+            source=source,
+            metadata=metadata,
+            entity_type=ref.kind.value,
+            activity_id=mapping.activity_id,
+            agent_id=mapping.agent_id,
+            parent_entity_id=mapping.parent_entity_id,
+            used_entities=list(mapping.used_entities),
+            activity_started_at_time=feedback.submitted_at.isoformat(),
+            activity_ended_at_time=feedback.submitted_at.isoformat(),
+        )
+        if entry is None:
+            raise RuntimeError(f"Semantica 未能持久化 UserFeedback：{ref.entity_id}")
+        return ref
+
+    @_serialized
     def get_lineage(self, ref: EvidenceRef) -> EvidenceLineage:
         """把 Semantica lineage 转为不泄漏上游类型的领域对象。"""
         raw_lineage: dict[str, Any] = self._provenance.get_lineage(ref.entity_id)
@@ -489,6 +580,7 @@ class SemanticaAdapter:
             entries=entries,
         )
 
+    @_serialized
     def verify_integrity(self, ref: EvidenceRef) -> IntegrityResult:
         """验证证据行、全局哈希链和本地决策状态。"""
         raw_lineage: dict[str, Any] = self._provenance.get_lineage(ref.entity_id)
@@ -517,6 +609,7 @@ class SemanticaAdapter:
             failures=tuple(failures),
         )
 
+    @_serialized
     def export_bundle(
         self,
         root_ref: EvidenceRef,
@@ -608,6 +701,7 @@ class SemanticaAdapter:
         serialized = graph.serialize(format="json-ld")
         return json.loads(str(serialized))
 
+    @_serialized
     def flush(self) -> None:
         """原子保存 ContextGraph 与 FAISS 决策状态。"""
         if self._context_graph is None or self._faiss_store is None:
@@ -698,6 +792,16 @@ class SemanticaAdapter:
                 parent_entity_id=parent_ref.entity_id,
                 used_entities=source_ids,
             )
+        if kind is EvidenceKind.USER_FEEDBACK:
+            if parent_ref is None:
+                raise ValueError("UserFeedback 必须显式提供 AgentDecision 父实体")
+            feedback_digest = target_ref.entity_id.rsplit(":", 1)[-1]
+            return _ProvenanceMapping(
+                activity_id=f"whysignal:activity:user-feedback:{feedback_digest}",
+                agent_id="whysignal:agent:end-user",
+                parent_entity_id=parent_ref.entity_id,
+                used_entities=source_ids,
+            )
         raise ValueError(f"尚未支持的证据类型：{kind.value}")
 
     @staticmethod
@@ -764,7 +868,7 @@ class SemanticaAdapter:
             agent_decision=agent_decision,
             metadata=(
                 cast(JsonObject, payload)
-                if ref.kind is EvidenceKind.OUTCOME
+                if ref.kind in {EvidenceKind.OUTCOME, EvidenceKind.USER_FEEDBACK}
                 else {}
             ),
         )

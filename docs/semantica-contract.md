@@ -2,7 +2,7 @@
 
 ## 结论
 
-执行环境固定为 Python 3.12 和 `semantica==0.6.5`。六项硬契约均由真实
+执行环境固定为 Python 3.12 和 `semantica==0.6.5`。七类证据硬契约均由真实
 Semantica SQLite、ContextGraph、FAISS 和 PROV JSON-LD API 验证通过，测试没有
 用 mock 替代 Semantica。业务层只接触 `EvidencePort` 的字符串 ID、UTC 时间、哈希、
 类型和 JSON metadata。
@@ -34,7 +34,7 @@ Semantica 不是顶层聚合导出；上述类必须从各自子模块导入。
 | 归属主体 | `agent_id` | `wasAttributedTo` |
 
 映射集中在 `SemanticaAdapter._map_provenance()`；业务代码不感知 Semantica 类型。
-三类实体 ID 均由 kind 前缀和 `sha256(external_id)` 组成，跨进程、跨 SQLite 文件
+所有实体 ID 均由 kind 前缀和 `sha256(external_id)` 组成，跨进程、跨 SQLite 文件
 可重复生成；相同 external ID 的完全相同重试直接返回已有引用，不产生版本副本。
 领域模型在运行时只接受 `BTC-USDT-SWAP`。
 
@@ -48,7 +48,7 @@ lineage 不会把祖先活动的 used refs 聚合到根决策。0.6.5 的原始 
 `semantica_prov_jsonld` 中只移除这组多余的 plain/qualified derivation，保留原始
 Activity `used`、`wasGeneratedBy` 和 `wasAttributedTo` 三元组。
 
-## 六项契约结果
+## 核心契约结果
 
 1. **Observation 重启读取：PASS。** 固定 `provenance.db` 写入后，新 adapter 可从
    SQLite 读取同一实体；独立数据库对同一 external ID 生成同一实体 ID。
@@ -69,6 +69,9 @@ Activity `used`、`wasGeneratedBy` 和 `wasAttributedTo` 三元组。
    解析器逐项核对 `wasDerivedFrom`、Activity `used`、`wasGeneratedBy`、
    `wasAttributedTo` 的精确主体/客体 ID，并与新的 `ProvenanceManager` 直接读取的
    原始 lineage 交叉验证。
+7. **Outcome / UserFeedback 重启读取：PASS。** Outcome 以 Candidate 与到期价格窗口为
+   来源；UserFeedback 以 AgentDecision 为父实体。两者均保存真实业务 metadata，重启后
+   可按稳定 ID 读取、校验并幂等重放。
 
 最终命令：
 
@@ -91,6 +94,16 @@ generation，最后用 `os.replace()` 原子替换 `CURRENT` 指针。启动只�
 失败，合法幂等重试会先丢弃同进程脏内存、只加载 CURRENT 指向的已提交 generation，
 再按完整 intent 重建 ContextGraph/FAISS 并重新 flush。故障注入测试覆盖重启重试和
 同进程重试，且旧 CURRENT 在注入期间保持不变。
+
+同一个 adapter 的全部 mutation、lineage/integrity 读取和 `flush()` 由一把可重入锁
+串行化。在线编排对 `asyncio.to_thread` 的超时或取消不会取消底层同步线程：PG lease
+会持续 heartbeat 到真实调用 settle，再记录 pending 或传播取消。永久阻塞因此会保守
+阻塞当前 worker/shutdown，而不会释放 lease 后允许 takeover 与旧线程并发写本地状态。
+
+Outcome 与 UserFeedback 使用 `post_decision_evidence_outbox` 执行 PostgreSQL-first
+恢复：业务事实、不可变 payload 与 PENDING 状态先在一个 PG 事务中提交；Semantica
+成功后才以 owner+epoch fencing 保存 `EvidenceRef` 并变更为 RECORDED。暂态失败不会
+丢失 PG 事实，也不会让 API 虚称证据已经完成。
 
 所有 `source_refs` / `used_refs` 在写新证据前均从真实 lineage 解析，并逐项比较 ID、
 kind、UTC 时间和 content hash；随后执行完整性校验。字段伪造或来源自身被篡改都会在

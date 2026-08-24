@@ -60,17 +60,27 @@ export interface SignalDetailResponse {
   data_freshness: DataFreshness
   disclaimer: string
   evidence_url: string
+  outcome: {
+    evaluated_at: string
+    evaluation_due_at: string
+    direction: 'UP' | 'DOWN' | 'FLAT'
+    realized_return_pct: string
+    max_abs_move_pct: string
+    evidence_status: 'PENDING' | 'RECORDED'
+    evidence_ref: string | null
+  } | null
 }
 
 export interface EvidenceReference {
   entity_id: string
-  kind: 'Observation' | 'DerivedFeature' | 'RuleCondition' | 'SignalCandidate' | 'AgentDecision'
+  kind: 'Observation' | 'DerivedFeature' | 'RuleCondition' | 'SignalCandidate' | 'AgentDecision' | 'Outcome' | 'UserFeedback'
   occurred_at: string
   content_hash: string
   source: string | null
   formula_version: string | null
   rule_version: string | null
   agent_decision: string | null
+  metadata: Record<string, unknown>
 }
 
 export interface EvidenceRelation {
@@ -81,6 +91,7 @@ export interface EvidenceRelation {
 
 export interface SignalEvidenceResponse {
   root_ref: EvidenceReference
+  root_refs: EvidenceReference[]
   references: EvidenceReference[]
   relations: EvidenceRelation[]
   integrity: { valid: boolean; checked_entries: number }
@@ -94,6 +105,8 @@ export interface FeedbackResponse {
   feedback_type: FeedbackType
   comment: string | null
   created_at: string
+  evidence_status: 'PENDING' | 'RECORDED'
+  evidence_ref: string | null
 }
 
 export class ApiError extends Error {

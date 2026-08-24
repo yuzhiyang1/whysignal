@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -16,10 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from whysignal.agent.models import CitedClaim, InvestigationResult
 from whysignal.api.dependencies import AppDependencies
-from whysignal.evidence.models import EvidenceKind, EvidenceLineageEntry, EvidenceRef
+from whysignal.evidence.models import EvidenceKind, EvidenceLineageEntry, EvidenceRef, JsonValue
 from whysignal.evidence.port import EvidencePort
-from whysignal.persistence.models import SignalRecord
-from whysignal.persistence.repositories import UserFeedbackRepository
+from whysignal.evidence.post_decision import PostDecisionEvidenceService
+from whysignal.persistence.models import SignalOutcomeRecord, SignalRecord
+from whysignal.persistence.repositories import (
+    PostDecisionEvidenceOutboxRepository,
+    UserFeedbackRepository,
+)
 from whysignal.signals.models import SignalStatus
 
 router = APIRouter(prefix="/api/signals", tags=["signals"])
@@ -71,6 +75,19 @@ class SignalDetailResponse(BaseModel):
     data_freshness: DataFreshness
     disclaimer: str
     evidence_url: str
+    outcome: "SignalOutcomeResponse | None" = None
+
+
+class SignalOutcomeResponse(BaseModel):
+    """到期后实际市场表现；只陈述事实，不表达预测准确率。"""
+
+    evaluated_at: datetime
+    evaluation_due_at: datetime
+    direction: Literal["UP", "DOWN", "FLAT"]
+    realized_return_pct: str
+    max_abs_move_pct: str
+    evidence_status: Literal["PENDING", "RECORDED"]
+    evidence_ref: str | None
 
 
 class SignalListItem(BaseModel):
@@ -107,6 +124,7 @@ class EvidenceReferenceResponse(BaseModel):
     formula_version: str | None
     rule_version: str | None
     agent_decision: str | None
+    metadata: dict[str, object]
 
 
 class EvidenceRelationResponse(BaseModel):
@@ -128,6 +146,7 @@ class SignalEvidenceResponse(BaseModel):
     """详情页可展开的依据时间线与关系。"""
 
     root_ref: EvidenceReferenceResponse
+    root_refs: list[EvidenceReferenceResponse]
     references: list[EvidenceReferenceResponse]
     relations: list[EvidenceRelationResponse]
     integrity: EvidenceIntegrityResponse
@@ -158,6 +177,8 @@ class FeedbackResponse(BaseModel):
     feedback_type: str
     comment: str | None
     created_at: datetime
+    evidence_status: Literal["PENDING", "RECORDED"]
+    evidence_ref: str | None
 
 
 def get_dependencies(request: Request) -> AppDependencies:
@@ -246,9 +267,14 @@ async def get_signal_detail(
     """按 ID 返回可直接渲染的完整信号卡片。"""
     async with session_factory() as session:
         signal = await session.get(SignalRecord, signal_id)
+        outcome = await session.scalar(
+            select(SignalOutcomeRecord).where(
+                SignalOutcomeRecord.signal_id == signal_id
+            )
+        )
     if signal is None:
         raise _api_error(404, "SIGNAL_NOT_FOUND", "信号不存在")
-    return _detail_response(signal)
+    return await _detail_response(session_factory, signal, outcome)
 
 
 @router.get("/{signal_id}/evidence", response_model=SignalEvidenceResponse)
@@ -262,31 +288,86 @@ async def get_signal_evidence(
     """读取已落盘的 AgentDecision 依据链及完整性摘要。"""
     async with session_factory() as session:
         signal = await session.get(SignalRecord, signal_id)
+        post_decision_rows = await PostDecisionEvidenceOutboxRepository(
+            session
+        ).list_for_signal(signal_id)
     if signal is None:
         raise _api_error(404, "SIGNAL_NOT_FOUND", "信号不存在")
     raw_ref = signal.snapshot.get("decision_ref")
     if not isinstance(raw_ref, dict):
         raise _api_error(409, "EVIDENCE_NOT_READY", "信号依据尚未完成")
+    if any(row.status != "RECORDED" for row in post_decision_rows):
+        raise _api_error(409, "EVIDENCE_NOT_READY", "事后依据仍在恢复")
     try:
-        root_ref = _evidence_ref(raw_ref)
-        integrity = await asyncio.to_thread(evidence_port.verify_integrity, root_ref)
+        decision_root = _evidence_ref(raw_ref)
+        if decision_root.kind is not EvidenceKind.AGENT_DECISION:
+            raise ValueError("decision root 类型不匹配")
+        post_decision_roots: list[EvidenceRef] = []
+        expected_kinds = {
+            "OUTCOME": EvidenceKind.OUTCOME,
+            "USER_FEEDBACK": EvidenceKind.USER_FEEDBACK,
+        }
+        for row in post_decision_rows:
+            if not isinstance(row.evidence_ref, dict):
+                raise ValueError("RECORDED outbox 缺少 EvidenceRef")
+            root = _evidence_ref(row.evidence_ref)
+            if root.kind is not expected_kinds.get(row.aggregate_kind):
+                raise ValueError("事后证据 root 类型不匹配")
+            post_decision_roots.append(root)
+        root_refs = [decision_root, *post_decision_roots]
+        if len({item.entity_id for item in root_refs}) != len(root_refs):
+            raise ValueError("证据 root 重复")
+    except (KeyError, TypeError, ValueError) as error:
+        raise _api_error(
+            409,
+            "EVIDENCE_INTEGRITY_FAILED",
+            "信号依据完整性校验失败",
+        ) from error
+    try:
+        integrity_results = [
+            await asyncio.to_thread(evidence_port.verify_integrity, root_ref)
+            for root_ref in root_refs
+        ]
     except Exception as error:  # noqa: BLE001 - 外部存储细节不得进入 HTTP 响应
         raise _api_error(409, "EVIDENCE_UNAVAILABLE", "信号依据暂时不可用") from error
-    if not integrity.valid:
+    if any(not item.valid for item in integrity_results):
         raise _api_error(409, "EVIDENCE_INTEGRITY_FAILED", "信号依据完整性校验失败")
     try:
-        lineage = await asyncio.to_thread(evidence_port.get_lineage, root_ref)
+        lineages = [
+            await asyncio.to_thread(evidence_port.get_lineage, root_ref)
+            for root_ref in root_refs
+        ]
     except Exception as error:  # noqa: BLE001 - 外部存储细节不得进入 HTTP 响应
         raise _api_error(409, "EVIDENCE_UNAVAILABLE", "信号依据暂时不可用") from error
-    entries_by_id = {entry.ref.entity_id: entry for entry in lineage.entries}
+    entries_by_id = {
+        entry.ref.entity_id: entry
+        for lineage in lineages
+        for entry in lineage.entries
+    }
+    refs_by_id = {
+        ref.entity_id: ref for lineage in lineages for ref in lineage.refs
+    }
+    relations_by_key = {
+        (
+            relation.relation_type.value,
+            relation.subject_id,
+            relation.object_id,
+        ): relation
+        for lineage in lineages
+        for relation in lineage.relations
+    }
     return SignalEvidenceResponse(
         root_ref=_reference_response(
-            lineage.root_ref,
-            entries_by_id.get(lineage.root_ref.entity_id),
+            root_refs[0],
+            entries_by_id.get(root_refs[0].entity_id),
         ),
+        root_refs=[
+            _reference_response(ref, entries_by_id.get(ref.entity_id))
+            for ref in root_refs
+        ],
         references=[
             _reference_response(ref, entries_by_id.get(ref.entity_id))
-            for ref in lineage.refs
+            for ref in refs_by_id.values()
         ],
         relations=[
             EvidenceRelationResponse(
@@ -294,11 +375,11 @@ async def get_signal_evidence(
                 subject_id=relation.subject_id,
                 object_id=relation.object_id,
             )
-            for relation in lineage.relations
+            for relation in relations_by_key.values()
         ],
         integrity=EvidenceIntegrityResponse(
-            valid=integrity.valid,
-            checked_entries=integrity.checked_entries,
+            valid=True,
+            checked_entries=len(refs_by_id),
         ),
     )
 
@@ -311,12 +392,33 @@ async def submit_signal_feedback(
     session_factory: Annotated[
         async_sessionmaker[AsyncSession], Depends(get_session_factory)
     ],
+    dependencies: Annotated[AppDependencies, Depends(get_dependencies)],
 ) -> FeedbackResponse:
-    """幂等保存反馈；相同业务键改写内容时显式报告冲突。"""
+    """PG-first 幂等保存反馈，并明确返回 Semantica RECORDED/PENDING 状态。"""
     async with session_factory() as session, session.begin():
         signal = await session.get(SignalRecord, signal_id)
         if signal is None:
             raise _api_error(404, "SIGNAL_NOT_FOUND", "信号不存在")
+        raw_decision_ref = signal.snapshot.get("decision_ref")
+        try:
+            decision_ref = (
+                _evidence_ref(raw_decision_ref)
+                if isinstance(raw_decision_ref, dict)
+                else None
+            )
+        except (KeyError, TypeError, ValueError):
+            decision_ref = None
+        if (
+            decision_ref is None
+            or decision_ref.kind is not EvidenceKind.AGENT_DECISION
+            or SignalStatus(signal.status)
+            in {SignalStatus.CANDIDATE, SignalStatus.INVESTIGATING}
+        ):
+            raise _api_error(
+                409,
+                "FEEDBACK_DECISION_NOT_READY",
+                "信号决定依据尚未完成",
+            )
         repository = UserFeedbackRepository(session)
         existing = await repository.find(
             signal_id=signal_id,
@@ -339,17 +441,46 @@ async def submit_signal_feedback(
                 "FEEDBACK_IDEMPOTENCY_CONFLICT",
                 "该反馈类型已提交且内容不同",
             )
-        response.status_code = 200 if existing is not None else 201
-        return FeedbackResponse(
-            id=feedback.id,
-            signal_id=feedback.signal_id,
-            feedback_type=feedback.feedback_type,
-            comment=feedback.comment,
-            created_at=feedback.created_at,
+        outbox_payload = _feedback_outbox_payload(
+            signal,
+            feedback.id,
+            feedback.created_at,
+            payload.feedback_type,
+            payload.comment,
+            cast(dict[str, JsonValue], raw_decision_ref),
         )
+        await PostDecisionEvidenceOutboxRepository(session).get_or_create(
+            signal_id=signal_id,
+            aggregate_kind="USER_FEEDBACK",
+            aggregate_id=feedback.id,
+            payload=outbox_payload,
+        )
+    response.status_code = 200 if existing is not None else 201
+    evidence_status: Literal["PENDING", "RECORDED"] = "PENDING"
+    evidence_ref: str | None = None
+    if dependencies.evidence_port is not None:
+        sync = await PostDecisionEvidenceService(
+            session_factory,
+            dependencies.evidence_port,
+        ).process_aggregate("USER_FEEDBACK", feedback.id)
+        evidence_status = sync.status
+        evidence_ref = sync.evidence_ref.entity_id if sync.evidence_ref else None
+    return FeedbackResponse(
+        id=feedback.id,
+        signal_id=feedback.signal_id,
+        feedback_type=feedback.feedback_type,
+        comment=feedback.comment,
+        created_at=feedback.created_at,
+        evidence_status=evidence_status,
+        evidence_ref=evidence_ref,
+    )
 
 
-def _detail_response(signal: SignalRecord) -> SignalDetailResponse:
+async def _detail_response(
+    session_factory: async_sessionmaker[AsyncSession],
+    signal: SignalRecord,
+    outcome: SignalOutcomeRecord | None,
+) -> SignalDetailResponse:
     """把数据库事实快照映射为稳定且不泄漏内部信息的响应。"""
     snapshot = signal.snapshot
     status = SignalStatus(signal.status)
@@ -373,6 +504,27 @@ def _detail_response(signal: SignalRecord) -> SignalDetailResponse:
         if expected_decision is not None and result.decision != expected_decision:
             raise _api_error(409, "SIGNAL_SNAPSHOT_INVALID", "信号依据快照不可用")
     freshness = _data_freshness(snapshot)
+    outcome_response: SignalOutcomeResponse | None = None
+    if outcome is not None:
+        async with session_factory() as session:
+            outbox = await PostDecisionEvidenceOutboxRepository(
+                session
+            ).find_by_aggregate("OUTCOME", outcome.id)
+        if outbox is None:
+            raise _api_error(409, "SIGNAL_OUTCOME_INVALID", "结果依据状态不可用")
+        outcome_response = SignalOutcomeResponse(
+            evaluated_at=outcome.evaluated_at,
+            evaluation_due_at=outcome.evaluation_window_end,
+            direction=outcome.direction,  # type: ignore[arg-type]
+            realized_return_pct=str(outcome.snapshot["realized_return_pct"]),
+            max_abs_move_pct=str(outcome.snapshot["max_abs_move_pct"]),
+            evidence_status=outbox.status,  # type: ignore[arg-type]
+            evidence_ref=(
+                str(outbox.evidence_ref["entity_id"])
+                if isinstance(outbox.evidence_ref, dict)
+                else None
+            ),
+        )
     return SignalDetailResponse(
         id=signal.id,
         instrument=signal.instrument,
@@ -396,6 +548,7 @@ def _detail_response(signal: SignalRecord) -> SignalDetailResponse:
         data_freshness=freshness,
         disclaimer=_DISCLAIMER,
         evidence_url=f"/api/signals/{signal.id}/evidence",
+        outcome=outcome_response,
     )
 
 
@@ -441,7 +594,50 @@ def _reference_response(
         formula_version=entry.formula_version if entry is not None else None,
         rule_version=entry.rule_version if entry is not None else None,
         agent_decision=entry.agent_decision if entry is not None else None,
+        metadata=dict(entry.metadata) if entry is not None else {},
     )
+
+
+def _feedback_outbox_payload(
+    signal: SignalRecord,
+    feedback_id: UUID,
+    created_at: datetime,
+    feedback_type: str,
+    comment: str | None,
+    decision_ref: dict[str, JsonValue],
+) -> dict[str, JsonValue]:
+    """固化反馈事实与其 AgentDecision 父引用，供故障后无请求上下文恢复。"""
+    domain = {
+        "feedback_id": str(feedback_id),
+        "signal_id": str(signal.id),
+        "feedback_type": feedback_type,
+        "comment": comment,
+        "submitted_at": created_at.isoformat(),
+        "instrument": signal.instrument,
+        "rule_version": signal.rule_version,
+    }
+    content_hash = hashlib.sha256(
+        json.dumps(
+            domain,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "version": 1,
+        "aggregate_kind": "USER_FEEDBACK",
+        "decision_ref": decision_ref,
+        "feedback": {
+            "external_id": f"user-feedback:{feedback_id}",
+            **domain,
+            "content_hash": content_hash,
+            "metadata": {
+                "rule_version": signal.rule_version,
+                "candidate_key": signal.idempotency_key,
+            },
+        },
+    }
 
 
 def _encode_cursor(

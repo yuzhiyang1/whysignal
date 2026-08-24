@@ -150,6 +150,33 @@ async def test_collect_time_skew_fails_closed_and_records_gap() -> None:
     assert writer.writes[0]["snapshot"]["category"] == "TIMESTAMP_SKEW"
 
 
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("price", Decimal("NaN")),
+        ("volume_24h", Decimal("Infinity")),
+        ("open_interest", Decimal("0")),
+        ("price", Decimal("-1")),
+        ("funding_rate", Decimal("-Infinity")),
+    ],
+)
+@pytest.mark.asyncio
+async def test_collect_invalid_numeric_domain_fails_closed_and_records_gap(
+    field_name: str,
+    value: Decimal,
+) -> None:
+    """任一非法 live 组件必须在原子写入前失败，并留下 COLLECTION_GAP。"""
+    writer = FakeObservationWriter()
+    invalid = replace(_snapshot(), **{field_name: value})
+    collector = MarketCollector(FakeMarketDataPort(invalid), writer, clock=lambda: AS_OF)
+
+    with pytest.raises(MarketCollectionFailed, match="INVALID_NUMERIC_VALUE"):
+        await collector.collect(AS_OF)
+
+    assert [item["kind"] for item in writer.writes] == ["COLLECTION_GAP"]
+    assert writer.writes[0]["snapshot"]["category"] == "INVALID_NUMERIC_VALUE"
+
+
 @pytest.mark.asyncio
 async def test_collect_source_error_records_gap_and_does_not_return_snapshot() -> None:
     """请求重试耗尽后，采集器应留下 gap 审计而非交给下游规则一个旧快照。"""
@@ -238,6 +265,56 @@ class FakeObservationWriter:
         """保留采集器写入，供行为断言使用。"""
         self.writes.append(kwargs)
         return object()
+
+    async def write_snapshot(self, snapshot: MarketSnapshot) -> tuple[object, ...]:
+        """按生产端口语义展开四组件，离线断言仍观察公开写入内容。"""
+        assert snapshot.collection_slot_at is not None
+        values = (
+            ("PRICE", snapshot.price, "USDT", snapshot.price_observed_at),
+            (
+                "VOLUME_24H",
+                snapshot.volume_24h,
+                "CONTRACT",
+                snapshot.volume_observed_at or snapshot.price_observed_at,
+            ),
+            (
+                "OPEN_INTEREST",
+                snapshot.open_interest,
+                "CONTRACT",
+                snapshot.open_interest_observed_at,
+            ),
+            ("FUNDING_RATE", snapshot.funding_rate, "RATE", snapshot.funding_observed_at),
+        )
+        for kind, numeric_value, unit, observed_at in values:
+            await self.get_or_create(
+                source="OKX",
+                instrument=snapshot.instrument,
+                observed_at=observed_at,
+                collection_slot_at=snapshot.collection_slot_at,
+                kind=kind,
+                numeric_value=numeric_value,
+                unit=unit,
+                snapshot={"decimal_value": str(numeric_value)},
+            )
+        return tuple(object() for _ in values)
+
+    async def write_gap(
+        self,
+        *,
+        collected_at: datetime,
+        category: str,
+        details: dict[str, object],
+    ) -> object:
+        """记录独立 gap 事务的公开参数。"""
+        return await self.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=collected_at,
+            kind="COLLECTION_GAP",
+            numeric_value=None,
+            unit=None,
+            snapshot={"category": category, **details},
+        )
 
 
 class FailingMarketDataPort:

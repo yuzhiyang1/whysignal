@@ -71,6 +71,7 @@ _TERMINAL_STATUSES = frozenset(
 )
 _ExternalResult = TypeVar("_ExternalResult")
 logger = logging.getLogger(__name__)
+_CANDIDATE_LOCK_STRIPES = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +138,10 @@ class SignalInvestigationService:
         self._heartbeat_enabled = heartbeat_enabled
         self._worker_id = uuid4().hex
         self._fault_injector = fault_injector or (lambda phase: None)
-        self._candidate_locks: dict[str, asyncio.Lock] = {}
+        # 固定条带数限制进程内内存；真正的跨实例正确性仍由 PG lease/fencing 保证。
+        self._candidate_locks = tuple(
+            asyncio.Lock() for _ in range(_CANDIDATE_LOCK_STRIPES)
+        )
 
     async def investigate(
         self,
@@ -149,9 +153,7 @@ class SignalInvestigationService:
     ) -> SignalInvestigationOutcome:
         """按持久化 phase 恢复调查；任何外部调用都不占用 PG 事务。"""
         _validate_inputs(features, rule_result, rule_config, as_of)
-        lock = self._candidate_locks.setdefault(
-            rule_result.idempotency_key, asyncio.Lock()
-        )
+        lock = self._candidate_lock_for(rule_result.idempotency_key)
         async with lock:
             return await self._investigate_locked(
                 features=features,
@@ -159,6 +161,12 @@ class SignalInvestigationService:
                 rule_config=rule_config,
                 as_of=as_of,
             )
+
+    def _candidate_lock_for(self, candidate_key: str) -> asyncio.Lock:
+        """把任意历史候选稳定映射到固定条带，避免按候选永久保留 Lock。"""
+        digest = sha256(candidate_key.encode("utf-8")).digest()
+        index = int.from_bytes(digest[:8], byteorder="big") % len(self._candidate_locks)
+        return self._candidate_locks[index]
 
     async def resume_pending(
         self, *, limit: int = 100
@@ -401,6 +409,7 @@ class SignalInvestigationService:
                             combined_plan,
                         ),
                         timeout_seconds=self._semantica_timeout_seconds,
+                        settle_before_exit=True,
                     )
                 except LeaseLost:
                     raise
@@ -484,6 +493,7 @@ class SignalInvestigationService:
                             used_refs,
                         ),
                         timeout_seconds=self._semantica_timeout_seconds,
+                        settle_before_exit=True,
                     )
                 except LeaseLost:
                     raise
@@ -620,8 +630,9 @@ class SignalInvestigationService:
         operation: Callable[[], Awaitable[_ExternalResult]],
         *,
         timeout_seconds: float,
+        settle_before_exit: bool = False,
     ) -> _ExternalResult:
-        """在有界外部调用期间心跳续租；心跳丢失立即丢弃旧 worker 结果。"""
+        """在外部调用期间心跳续租，并为同步证据副作用提供 settle fencing。"""
         # preflight 必须先于 operation coroutine/task 创建：旧 epoch 即使尚未到
         # 周期 heartbeat，也绝不能触发一次 Context/Model/Semantica 副作用。
         await self._renew_lease(lease, phase)
@@ -636,9 +647,18 @@ class SignalInvestigationService:
                 await self._renew_lease(lease, phase)
 
         operation_task = asyncio.create_task(invoke())
-        heartbeat_task = (
-            asyncio.create_task(heartbeat()) if self._heartbeat_enabled else None
-        )
+        # asyncio.to_thread 无法被取消；这类 Semantica 边界即使在故障注入测试中
+        # 关闭了普通 heartbeat，也必须强制续租直到同步线程真正 settle。
+        heartbeat_required = self._heartbeat_enabled or settle_before_exit
+        heartbeat_task = asyncio.create_task(heartbeat()) if heartbeat_required else None
+        if settle_before_exit:
+            return await self._wait_for_settled_external(
+                lease=lease,
+                phase=phase,
+                operation_task=operation_task,
+                heartbeat_task=heartbeat_task,
+                timeout_seconds=timeout_seconds,
+            )
         try:
             async with asyncio.timeout(timeout_seconds):
                 if heartbeat_task is None:
@@ -659,6 +679,96 @@ class SignalInvestigationService:
                 operation_task,
                 *(task for task in (heartbeat_task,) if task is not None),
                 return_exceptions=True,
+            )
+
+    async def _wait_for_settled_external(
+        self,
+        *,
+        lease: AttemptLease,
+        phase: InvestigationPhase,
+        operation_task: asyncio.Task[_ExternalResult],
+        heartbeat_task: asyncio.Task[None] | None,
+        timeout_seconds: float,
+    ) -> _ExternalResult:
+        """同步线程不可取消；超时或取消后持续续租，直到底层调用真正结束。"""
+        watched: set[asyncio.Task[object]] = {cast(asyncio.Task[object], operation_task)}
+        if heartbeat_task is not None:
+            watched.add(cast(asyncio.Task[object], heartbeat_task))
+        try:
+            done, _ = await asyncio.wait(
+                watched,
+                timeout=timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            await self._settle_external(operation_task, heartbeat_task)
+            await self._release_cancelled_lease(lease, phase)
+            raise
+
+        if operation_task in done:
+            await self._stop_heartbeat(heartbeat_task)
+            return await operation_task
+        if heartbeat_task is not None and heartbeat_task in done:
+            # lease 心跳失败时仍不能让正在运行的同步线程越过 fencing 边界。
+            await self._settle_external(operation_task, heartbeat_task)
+            await heartbeat_task  # pragma: no cover - 必然抛出心跳异常
+            raise RuntimeError("租约 heartbeat 意外正常结束")  # pragma: no cover
+
+        try:
+            await self._settle_external(operation_task, heartbeat_task)
+        except asyncio.CancelledError:
+            await self._release_cancelled_lease(lease, phase)
+            raise
+        raise TimeoutError(f"外部调用超过 {timeout_seconds} 秒")
+
+    async def _settle_external(
+        self,
+        operation_task: asyncio.Task[_ExternalResult],
+        heartbeat_task: asyncio.Task[None] | None,
+    ) -> None:
+        """屏蔽等待者取消，直到不可取消的同步调用 settle，再停止 heartbeat。"""
+        cancelled = False
+        while not operation_task.done():
+            try:
+                await asyncio.shield(operation_task)
+            except asyncio.CancelledError:
+                cancelled = True
+                continue
+            except Exception:  # noqa: BLE001 - settle 只负责确认线程已经结束
+                break
+        await self._stop_heartbeat(heartbeat_task)
+        # 读取异常可避免后台 task 产生“异常未检索”告警；恢复阶段会幂等对账。
+        if operation_task.done() and not operation_task.cancelled():
+            operation_task.exception()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    @staticmethod
+    async def _stop_heartbeat(heartbeat_task: asyncio.Task[None] | None) -> None:
+        """仅在同步副作用 settle 后停止并回收续租任务。"""
+        if heartbeat_task is None:
+            return
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    async def _release_cancelled_lease(
+        self,
+        lease: AttemptLease,
+        phase: InvestigationPhase,
+    ) -> None:
+        """同步副作用 settle 后把取消记录为可恢复 pending，再释放当前 fence。"""
+        try:
+            async with self._session_factory() as session, session.begin():
+                await InvestigationAttemptRepository(session).release_fenced(
+                    lease,
+                    expected_phase=phase,
+                    error_type="CancelledError",
+                )
+        except LeaseLost:
+            logger.warning(
+                "取消后的调查租约已被接管：signal_id=%s epoch=%s",
+                lease.signal_id,
+                lease.epoch,
             )
 
     def _lease_deadline(self) -> datetime:
@@ -1218,6 +1328,7 @@ def _rebuild_features(
                 open_interest=open_interest.numeric_value,
                 funding_rate=funding.numeric_value,
                 price_observed_at=price.observed_at,
+                volume_observed_at=volume.observed_at,
                 open_interest_observed_at=open_interest.observed_at,
                 funding_observed_at=funding.observed_at,
                 collection_slot_at=slot,
