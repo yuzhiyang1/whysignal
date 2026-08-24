@@ -165,6 +165,23 @@ async def test_collect_source_error_records_gap_and_does_not_return_snapshot() -
     }
 
 
+@pytest.mark.parametrize("invalid_endpoint", [123, ["/api/v5/market/ticker"]])
+@pytest.mark.asyncio
+async def test_collect_rejects_non_string_error_endpoint(invalid_endpoint: object) -> None:
+    """数据端口若违反 endpoint 类型契约，collector 必须明确拒绝而非伪装成不适用。"""
+    writer = FakeObservationWriter()
+    collector = MarketCollector(
+        InvalidEndpointMarketDataPort(invalid_endpoint),
+        writer,
+        clock=lambda: AS_OF,
+    )
+
+    with pytest.raises(ValueError, match="endpoint.*字符串"):
+        await collector.collect(AS_OF)
+
+    assert writer.writes == []
+
+
 @pytest.mark.asyncio
 async def test_collect_2xx_html_records_invalid_json_gap() -> None:
     """OKX 返回 200 HTML 时，collector 必须记录分类 gap 而非抛出原始解码错误。"""
@@ -232,6 +249,20 @@ class FailingMarketDataPort:
             category="OKX_RETRY_EXHAUSTED",
             endpoint="/api/v5/market/ticker",
         )
+
+
+class InvalidEndpointMarketDataPort:
+    """模拟违反 endpoint 类型契约的数据端口。"""
+
+    def __init__(self, endpoint: object) -> None:
+        self._endpoint = endpoint
+
+    async def fetch_snapshot(self, instrument: str, as_of: datetime) -> MarketSnapshot:
+        """抛出带非法 endpoint 类型的分类错误。"""
+        del instrument, as_of
+        error = MarketDataError("invalid endpoint", category="OKX_INVALID_ENDPOINT")
+        error.endpoint = self._endpoint  # type: ignore[assignment]
+        raise error
 
 
 def _snapshot() -> MarketSnapshot:

@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from whysignal.evidence.models import JsonValue
 from whysignal.persistence.market_observation_keys import (
-    GAP_ENDPOINT_NOT_APPLICABLE,
     build_market_observation_key,
+    normalize_gap_endpoint,
 )
 from whysignal.persistence.models import (
     MarketObservationRecord,
@@ -50,9 +50,9 @@ class MarketObservationRepository:
         _require_utc(observed_at, "observed_at")
         requested_snapshot = dict(snapshot or {})
         if kind == "COLLECTION_GAP":
-            endpoint = requested_snapshot.get("endpoint")
-            if not isinstance(endpoint, str) or not endpoint.strip():
-                requested_snapshot["endpoint"] = GAP_ENDPOINT_NOT_APPLICABLE
+            requested_snapshot["endpoint"] = normalize_gap_endpoint(
+                requested_snapshot.get("endpoint")
+            )
         key_details = build_market_observation_key(
             source=source,
             instrument=instrument,

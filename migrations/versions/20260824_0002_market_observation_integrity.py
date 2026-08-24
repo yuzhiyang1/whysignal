@@ -5,12 +5,12 @@ Revises: 20260824_0001
 """
 
 from collections.abc import Sequence
+from datetime import datetime
+from hashlib import sha256
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
-
-from whysignal.persistence.market_observation_keys import build_market_observation_key
 
 revision: str = "20260824_0002"
 down_revision: str | None = "20260824_0001"
@@ -48,22 +48,22 @@ def upgrade() -> None:
     for row in rows:
         snapshot_value = row["snapshot"]
         snapshot = dict(snapshot_value) if isinstance(snapshot_value, dict) else {}
-        details = build_market_observation_key(
+        idempotency_key, missing_gap_fields = _build_v0002_market_observation_key(
             source=row["source"],
             instrument=row["instrument"],
             observed_at=row["observed_at"],
             kind=row["kind"],
             snapshot=snapshot,
         )
-        if details.missing_gap_fields:
+        if missing_gap_fields:
             snapshot["migration_compatibility"] = {
                 "market_observation_idempotency": "legacy_missing_"
-                + "_and_".join(details.missing_gap_fields),
+                + "_and_".join(missing_gap_fields),
             }
         connection.execute(
             observations.update()
             .where(observations.c.id == row["id"])
-            .values(idempotency_key=details.key, snapshot=snapshot)
+            .values(idempotency_key=idempotency_key, snapshot=snapshot)
         )
     op.alter_column("market_observations", "idempotency_key", nullable=False)
     op.create_unique_constraint(
@@ -110,3 +110,28 @@ def downgrade() -> None:
     )
     op.drop_column("market_observations", "idempotency_key")
     # NUMERIC -> Float 会损失已保存精度，故降级只逆转可无损恢复的 key 结构。
+
+
+def _build_v0002_market_observation_key(
+    *,
+    source: str,
+    instrument: str,
+    observed_at: datetime,
+    kind: str,
+    snapshot: dict[str, object],
+) -> tuple[str, tuple[str, ...]]:
+    """冻结 b42348b 发布时的 0002 回填算法，禁止随运行时 helper 漂移。"""
+    parts = [source, instrument, observed_at.isoformat(), kind]
+    missing_gap_fields: list[str] = []
+    if kind == "COLLECTION_GAP":
+        category = snapshot.get("category")
+        endpoint = snapshot.get("endpoint")
+        if not isinstance(category, str) or not category.strip():
+            category = "__legacy_missing_category__"
+            missing_gap_fields.append("category")
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            endpoint = "__legacy_missing_endpoint__"
+            missing_gap_fields.append("endpoint")
+        parts.extend((category, endpoint))
+    key = sha256("|".join(parts).encode("utf-8")).hexdigest()
+    return key, tuple(missing_gap_fields)

@@ -6,11 +6,12 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from whysignal.persistence.market_observation_keys import build_market_observation_key
@@ -18,6 +19,174 @@ from whysignal.persistence.models import MarketObservationRecord
 from whysignal.persistence.repositories import MarketObservationRepository
 
 REPOSITORY_ROOT = Path(__file__).parents[2]
+
+
+@pytest.mark.asyncio
+async def test_0002_backfill_is_frozen_to_published_b423_semantics() -> None:
+    """0002 必须永久使用 b423 发布时的 legacy endpoint 占位符。"""
+    database_url = _test_database_url()
+    gap_id = uuid4()
+    observed_at = datetime(2026, 8, 24, 1, 59, tzinfo=UTC)
+    await _reset_database(database_url)
+    _run_alembic(database_url, "upgrade", "20260824_0001")
+    await _insert_0001_gap_without_endpoint(
+        database_url,
+        gap_id=gap_id,
+        observed_at=observed_at,
+        category="STALE_DATA",
+    )
+
+    _run_alembic(database_url, "upgrade", "20260824_0002")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            row = (
+                await connection.execute(
+                    text(
+                        "SELECT idempotency_key, snapshot FROM market_observations "
+                        "WHERE id = :gap_id"
+                    ),
+                    {"gap_id": gap_id},
+                )
+            ).one()
+    finally:
+        await engine.dispose()
+
+    # 这里故意不调用运行时 helper；常量和拼接顺序来自已发布的 b42348b。
+    expected_key = sha256(
+        "|".join(
+            (
+                "OKX",
+                "BTC-USDT-SWAP",
+                observed_at.isoformat(),
+                "COLLECTION_GAP",
+                "STALE_DATA",
+                "__legacy_missing_endpoint__",
+            )
+        ).encode("utf-8")
+    ).hexdigest()
+    assert row.idempotency_key == expected_key
+    assert row.snapshot["migration_compatibility"] == {
+        "market_observation_idempotency": "legacy_missing_endpoint"
+    }
+
+
+@pytest.mark.asyncio
+async def test_upgrade_from_published_0002_normalizes_endpoint_and_preserves_gap_uuid() -> None:
+    """旧 0002 的本地 gap 升级后必须改用当前 key，合法重试仍返回原 UUID。"""
+    database_url = _test_database_url()
+    gap_id = uuid4()
+    observed_at = datetime(2026, 8, 24, 2, 0, tzinfo=UTC)
+    await _reset_database(database_url)
+    _run_alembic(database_url, "upgrade", "20260824_0001")
+    await _insert_0001_gap_without_endpoint(
+        database_url,
+        gap_id=gap_id,
+        observed_at=observed_at,
+        category="STALE_DATA",
+    )
+    # 显式停在 0002，并由上一契约测试保证这里就是 b423 发布时的真实旧语义。
+    _run_alembic(database_url, "upgrade", "20260824_0002")
+
+    _run_alembic(database_url, "upgrade", "head")
+
+    engine = create_async_engine(database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            migrated = await session.get(MarketObservationRecord, gap_id)
+            assert migrated is not None
+            duplicate = await MarketObservationRepository(session).get_or_create(
+                source="OKX",
+                instrument="BTC-USDT-SWAP",
+                observed_at=observed_at,
+                kind="COLLECTION_GAP",
+                snapshot={"category": "STALE_DATA", "reason": "retry after 0003"},
+            )
+            await session.commit()
+            row_count = await session.scalar(
+                select(func.count())
+                .select_from(MarketObservationRecord)
+                .where(
+                    MarketObservationRecord.source == "OKX",
+                    MarketObservationRecord.instrument == "BTC-USDT-SWAP",
+                    MarketObservationRecord.observed_at == observed_at,
+                    MarketObservationRecord.kind == "COLLECTION_GAP",
+                )
+            )
+            revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
+    finally:
+        await engine.dispose()
+
+    assert migrated.snapshot["endpoint"] == "NOT_APPLICABLE"
+    assert migrated.idempotency_key == build_market_observation_key(
+        source="OKX",
+        instrument="BTC-USDT-SWAP",
+        observed_at=observed_at,
+        kind="COLLECTION_GAP",
+        snapshot=migrated.snapshot,
+    ).key
+    assert duplicate.id == gap_id
+    assert row_count == 1
+    assert revision == "20260824_0003"
+    assert "20260824_0003 (head)" in _alembic_current(database_url)
+
+
+@pytest.mark.asyncio
+async def test_0003_fails_clearly_when_endpoint_normalization_would_merge_rows() -> None:
+    """规范化后若两个旧 gap 同 key，迁移必须明确失败且不能静默删行。"""
+    database_url = _test_database_url()
+    legacy_gap_id = uuid4()
+    observed_at = datetime(2026, 8, 24, 2, 1, tzinfo=UTC)
+    await _reset_database(database_url)
+    _run_alembic(database_url, "upgrade", "20260824_0001")
+    await _insert_0001_gap_without_endpoint(
+        database_url,
+        gap_id=legacy_gap_id,
+        observed_at=observed_at,
+        category="STALE_DATA",
+    )
+    _run_alembic(database_url, "upgrade", "20260824_0002")
+
+    engine = create_async_engine(database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            explicit_gap = await MarketObservationRepository(session).get_or_create(
+                source="OKX",
+                instrument="BTC-USDT-SWAP",
+                observed_at=observed_at,
+                kind="COLLECTION_GAP",
+                snapshot={"category": "STALE_DATA", "endpoint": "NOT_APPLICABLE"},
+            )
+            await session.commit()
+            assert explicit_gap.id != legacy_gap_id
+    finally:
+        await engine.dispose()
+
+    result = _run_alembic_result(database_url, "upgrade", "head")
+
+    assert result.returncode != 0
+    output = result.stdout + result.stderr
+    assert "0003 market observation idempotency conflict" in output
+
+    verification_engine = create_async_engine(database_url)
+    try:
+        async with verification_engine.connect() as connection:
+            row_count = await connection.scalar(
+                text(
+                    "SELECT count(*) FROM market_observations "
+                    "WHERE observed_at = :observed_at AND kind = 'COLLECTION_GAP'"
+                ),
+                {"observed_at": observed_at},
+            )
+            revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
+    finally:
+        await verification_engine.dispose()
+
+    assert row_count == 2
+    assert revision == "20260824_0002"
 
 
 @pytest.mark.asyncio
@@ -46,13 +215,13 @@ async def test_upgrade_head_from_0001_adds_market_observation_key_and_numeric() 
         await engine.dispose()
 
     assert dict(columns) == {"idempotency_key": "character varying", "numeric_value": "numeric"}
-    assert revision == "20260824_0002"
-    assert "20260824_0002 (head)" in _alembic_current(database_url)
+    assert revision == "20260824_0003"
+    assert "20260824_0003 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
-async def test_fresh_upgrade_head_installs_0002_market_observation_structure() -> None:
-    """空库直接 upgrade head 必须完整安装 0001 与 0002 的最终结构。"""
+async def test_fresh_upgrade_head_installs_0003_market_observation_structure() -> None:
+    """空库 upgrade head 必须依次执行冻结的 0002 与规范化 0003。"""
     database_url = _test_database_url()
     await _reset_database(database_url)
     _run_alembic(database_url, "upgrade", "head")
@@ -76,10 +245,10 @@ async def test_fresh_upgrade_head_installs_0002_market_observation_structure() -
     finally:
         await engine.dispose()
 
-    assert revision == "20260824_0002"
+    assert revision == "20260824_0003"
     assert numeric_type == "numeric"
     assert key_column == "NO"
-    assert "20260824_0002 (head)" in _alembic_current(database_url)
+    assert "20260824_0003 (head)" in _alembic_current(database_url)
 
 
 @pytest.mark.asyncio
@@ -173,12 +342,20 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
         ).key
     )
     assert legacy_gap.snapshot["migration_compatibility"] == {
-        "market_observation_idempotency": "legacy_missing_category"
+        "market_observation_idempotency": "legacy_missing_category_and_endpoint"
     }
+    assert legacy_gap.snapshot["endpoint"] == "NOT_APPLICABLE"
+    assert legacy_gap.idempotency_key == build_market_observation_key(
+        source="OKX",
+        instrument="BTC-USDT-SWAP",
+        observed_at=legacy_gap_at,
+        kind="COLLECTION_GAP",
+        snapshot=legacy_gap.snapshot,
+    ).key
     assert same_gap.id == gap_id
     assert different_gap.id != gap_id
     assert new_observation.numeric_value == Decimal("100.000000000000000001")
-    assert "20260824_0002 (head)" in _alembic_current(database_url)
+    assert "20260824_0003 (head)" in _alembic_current(database_url)
 
 
 async def _insert_0001_history(
@@ -236,6 +413,34 @@ async def _insert_0001_history(
         await engine.dispose()
 
 
+async def _insert_0001_gap_without_endpoint(
+    database_url: str,
+    *,
+    gap_id: UUID,
+    observed_at: datetime,
+    category: str,
+) -> None:
+    """按 0001 结构插入一个有 category、无 endpoint 的本地采集 gap。"""
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO market_observations "
+                    "(id, source, instrument, observed_at, kind, numeric_value, unit, snapshot) "
+                    "VALUES (:id, 'OKX', 'BTC-USDT-SWAP', :observed_at, "
+                    "'COLLECTION_GAP', NULL, NULL, CAST(:snapshot AS jsonb))"
+                ),
+                {
+                    "id": gap_id,
+                    "observed_at": observed_at,
+                    "snapshot": json.dumps({"category": category, "reason": "local validation"}),
+                },
+            )
+    finally:
+        await engine.dispose()
+
+
 def _test_database_url() -> str:
     """仅接受显式、隔离的 WhySignal 测试库 URL。"""
     database_url = os.environ.get("WHYSIGNAL_TEST_DATABASE_URL", "").strip()
@@ -254,6 +459,21 @@ def _run_alembic(database_url: str, command: str, revision: str) -> None:
         cwd=REPOSITORY_ROOT,
         env=environment,
         check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _run_alembic_result(
+    database_url: str, command: str, revision: str
+) -> subprocess.CompletedProcess[str]:
+    """执行预期失败的迁移，并把完整输出交给测试断言。"""
+    environment = {**os.environ, "WHYSIGNAL_TEST_DATABASE_URL": database_url}
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", command, revision],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
         capture_output=True,
         text=True,
     )

@@ -316,6 +316,20 @@ async def test_repository_normalizes_missing_gap_endpoint_without_merging_catego
             kind="COLLECTION_GAP",
             snapshot={"category": "STALE_DATA", "age_seconds": 62.0},
         )
+        none_endpoint_retry = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "STALE_DATA", "endpoint": None},
+        )
+        blank_endpoint_retry = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "STALE_DATA", "endpoint": " \t"},
+        )
         different_category = await repository.get_or_create(
             source="OKX",
             instrument="BTC-USDT-SWAP",
@@ -334,9 +348,33 @@ async def test_repository_normalizes_missing_gap_endpoint_without_merging_catego
         await session.commit()
 
     assert first.id == retry.id
+    assert none_endpoint_retry.id == first.id
+    assert blank_endpoint_retry.id == first.id
     assert first.snapshot["endpoint"] == "NOT_APPLICABLE"
     assert different_category.id != first.id
     assert different_category.snapshot["endpoint"] == "NOT_APPLICABLE"
+
+
+@pytest.mark.parametrize("invalid_endpoint", [123, ["/api/v5/market/ticker"]])
+@pytest.mark.asyncio
+async def test_repository_rejects_non_string_gap_endpoint(
+    session_factory: async_sessionmaker[AsyncSession],
+    invalid_endpoint: object,
+) -> None:
+    """整数和列表 endpoint 都是契约错误，不能静默改写成不适用。"""
+    async with session_factory() as session:
+        with pytest.raises(ValueError, match="endpoint.*字符串"):
+            await MarketObservationRepository(session).get_or_create(
+                source="OKX",
+                instrument="BTC-USDT-SWAP",
+                observed_at=datetime(2026, 8, 24, 2, 12, tzinfo=UTC),
+                kind="COLLECTION_GAP",
+                snapshot={"category": "OKX_INVALID_ENDPOINT", "endpoint": invalid_endpoint},
+            )
+
+        row_count = await session.scalar(select(func.count()).select_from(MarketObservationRecord))
+
+    assert row_count == 0
 
 
 class StaticMarketDataPort:

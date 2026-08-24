@@ -17,6 +17,17 @@ class MarketObservationKeyDetails:
     missing_gap_fields: tuple[str, ...] = ()
 
 
+def normalize_gap_endpoint(endpoint: object) -> str:
+    """规范缺省 endpoint；非空非字符串值属于契约错误，必须明确拒绝。"""
+    if endpoint is None:
+        return GAP_ENDPOINT_NOT_APPLICABLE
+    if not isinstance(endpoint, str):
+        raise ValueError("COLLECTION_GAP endpoint 必须是字符串、None 或缺省")
+    if not endpoint.strip():
+        return GAP_ENDPOINT_NOT_APPLICABLE
+    return endpoint
+
+
 def build_market_observation_key(
     *,
     source: str,
@@ -34,8 +45,7 @@ def build_market_observation_key(
         if not isinstance(category, str) or not category.strip():
             category = _LEGACY_MISSING_CATEGORY
             missing_gap_fields.append("category")
-        if not isinstance(endpoint, str) or not endpoint.strip():
-            endpoint = GAP_ENDPOINT_NOT_APPLICABLE
+        endpoint = normalize_gap_endpoint(endpoint)
         parts.extend((category, endpoint))
     return MarketObservationKeyDetails(
         key=sha256("|".join(parts).encode("utf-8")).hexdigest(),
