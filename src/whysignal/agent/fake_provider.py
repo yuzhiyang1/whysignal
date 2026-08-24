@@ -14,8 +14,18 @@ from whysignal.agent.models import (
 class FakeInvestigationProvider:
     """只按支持与反向证据数量裁决、不生成包外事实的确定性 Provider。"""
 
+    def __init__(self) -> None:
+        """保留实际调用请求，供演示回放审计 as_of 与引用边界。"""
+        self._calls: list[InvestigationRequest] = []
+
+    @property
+    def calls(self) -> tuple[InvestigationRequest, ...]:
+        """按调用顺序返回不可变审计视图。"""
+        return tuple(self._calls)
+
     async def investigate(self, request: InvestigationRequest) -> ModelInvestigationResult:
         """对规范事实稳定排序，并用是否存在支持/反向证据决定结果。"""
+        self._calls.append(request)
         confirmed = _claims_for_role(request.evidence_package, "CONFIRMED")
         supporting = _claims_for_role(request.evidence_package, "SUPPORTING")
         counter = _claims_for_role(request.evidence_package, "COUNTER")

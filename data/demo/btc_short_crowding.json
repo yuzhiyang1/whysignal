@@ -1,0 +1,36 @@
+{
+  "dataset_id": "whysignal.synthetic-demo.btc-short-crowding.v1",
+  "data_classification": "SYNTHETIC_DEMO",
+  "disclaimer": "匿名合成演示数据，不是真实 BTC 历史，不代表预测准确率，也不构成投资建议。",
+  "instrument": "BTC-USDT-SWAP",
+  "interval_minutes": 5,
+  "candidate_as_of": "2026-08-01T00:30:00Z",
+  "evaluation_window_minutes": 25,
+  "rule_config": {
+    "version": "short_crowding.v1",
+    "validation_status": "UNVALIDATED_DEMO_DEFAULT",
+    "window_minutes": 30,
+    "min_oi_change_pct": "3.0",
+    "max_price_change_pct": "1.0",
+    "required_negative_funding_samples": 3,
+    "max_staleness_seconds": 30
+  },
+  "snapshots": [
+    {"collection_slot_at": "2026-08-01T00:00:00Z", "observed_at": "2026-08-01T00:00:00Z", "price": "100000", "volume_24h": "25000", "open_interest": "1000", "funding_rate": "0.0001"},
+    {"collection_slot_at": "2026-08-01T00:05:00Z", "observed_at": "2026-08-01T00:05:00Z", "price": "100100", "volume_24h": "25100", "open_interest": "1003", "funding_rate": "0.0000"},
+    {"collection_slot_at": "2026-08-01T00:10:00Z", "observed_at": "2026-08-01T00:10:00Z", "price": "100200", "volume_24h": "25200", "open_interest": "1006", "funding_rate": "0.0001"},
+    {"collection_slot_at": "2026-08-01T00:15:00Z", "observed_at": "2026-08-01T00:15:00Z", "price": "100250", "volume_24h": "25300", "open_interest": "1010", "funding_rate": "-0.0001"},
+    {"collection_slot_at": "2026-08-01T00:20:00Z", "observed_at": "2026-08-01T00:20:00Z", "price": "100300", "volume_24h": "25400", "open_interest": "1017", "funding_rate": "-0.0002"},
+    {"collection_slot_at": "2026-08-01T00:25:00Z", "observed_at": "2026-08-01T00:25:00Z", "price": "100400", "volume_24h": "25500", "open_interest": "1024", "funding_rate": "-0.0003"},
+    {"collection_slot_at": "2026-08-01T00:30:00Z", "observed_at": "2026-08-01T00:30:00Z", "price": "100500", "volume_24h": "25600", "open_interest": "1031", "funding_rate": "-0.0004"},
+    {"collection_slot_at": "2026-08-01T00:35:00Z", "observed_at": "2026-08-01T00:35:00Z", "price": "100200", "volume_24h": "25700", "open_interest": "1028", "funding_rate": "-0.0002"},
+    {"collection_slot_at": "2026-08-01T00:40:00Z", "observed_at": "2026-08-01T00:40:00Z", "price": "99800", "volume_24h": "25800", "open_interest": "1020", "funding_rate": "0.0000"},
+    {"collection_slot_at": "2026-08-01T00:45:00Z", "observed_at": "2026-08-01T00:45:00Z", "price": "99500", "volume_24h": "25900", "open_interest": "1012", "funding_rate": "0.0001"},
+    {"collection_slot_at": "2026-08-01T00:50:00Z", "observed_at": "2026-08-01T00:50:00Z", "price": "99200", "volume_24h": "26000", "open_interest": "1005", "funding_rate": "0.0001"},
+    {"collection_slot_at": "2026-08-01T00:55:00Z", "observed_at": "2026-08-01T00:55:00Z", "price": "99000", "volume_24h": "26100", "open_interest": "998", "funding_rate": "0.0002"}
+  ],
+  "contexts": [
+    {"external_id": "synthetic-context-before", "occurred_at": "2026-08-01T00:25:00Z", "fact": "合成演示上下文：当前公开市场结构与规则条件一致。", "role": "SUPPORTING"},
+    {"external_id": "synthetic-context-after", "occurred_at": "2026-08-01T00:35:00Z", "fact": "合成演示未来上下文：此记录只能供事后评估边界验证。", "role": "COUNTER"}
+  ]
+}

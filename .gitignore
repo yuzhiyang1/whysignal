@@ -7,6 +7,9 @@ __pycache__/
 .coverage
 htmlcov/
 .env
-data/
+data/*
+!data/demo/
+data/demo/*
+!data/demo/btc_short_crowding.json
 /web/node_modules/
 /web/dist/

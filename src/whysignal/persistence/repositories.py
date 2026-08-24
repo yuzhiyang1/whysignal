@@ -23,6 +23,7 @@ from whysignal.persistence.models import (
     InvestigationAttemptRecord,
     MarketObservationRecord,
     NotificationAttemptRecord,
+    SignalOutcomeRecord,
     SignalRecord,
     UserFeedbackRecord,
 )
@@ -67,6 +68,10 @@ class AttemptLease:
 
 class MarketObservationIdempotencyConflict(RuntimeError):
     """同一采集槽幂等键已绑定到不同的不可变行情内容。"""
+
+
+class SignalOutcomeIdempotencyConflict(RuntimeError):
+    """同一信号的事后评估已绑定到不同事件时间或结果。"""
 
 
 class MarketObservationRepository:
@@ -121,8 +126,9 @@ class MarketObservationRepository:
         numeric_value: Decimal | None = None,
         unit: str | None = None,
         snapshot: Mapping[str, JsonValue] | None = None,
+        record_id: UUID | None = None,
     ) -> MarketObservationRecord:
-        """原子写入行情；普通观察按窗口去重，gap 按类别和端点去重。"""
+        """原子写入行情；回放可注入稳定 ID，其余调用仍使用数据库默认 UUID。"""
         _require_supported_instrument(instrument)
         _require_utc(observed_at, "observed_at")
         effective_collection_slot = collection_slot_at or observed_at
@@ -143,19 +149,22 @@ class MarketObservationRepository:
         if kind == "COLLECTION_GAP" and key_details.missing_gap_fields:
             missing_fields = ", ".join(key_details.missing_gap_fields)
             raise ValueError(f"COLLECTION_GAP 必须包含非空字段：{missing_fields}")
+        values: dict[str, object] = {
+            "source": source,
+            "instrument": instrument,
+            "observed_at": observed_at,
+            "collection_slot_at": effective_collection_slot,
+            "kind": kind,
+            "idempotency_key": key_details.key,
+            "numeric_value": numeric_value,
+            "unit": unit,
+            "snapshot": requested_snapshot,
+        }
+        if record_id is not None:
+            values["id"] = record_id
         statement = (
             insert(MarketObservationRecord)
-            .values(
-                source=source,
-                instrument=instrument,
-                observed_at=observed_at,
-                collection_slot_at=effective_collection_slot,
-                kind=kind,
-                idempotency_key=key_details.key,
-                numeric_value=numeric_value,
-                unit=unit,
-                snapshot=requested_snapshot,
-            )
+            .values(**values)
             .on_conflict_do_nothing()
             .returning(MarketObservationRecord)
         )
@@ -190,7 +199,9 @@ class MarketObservationRepository:
             existing.unit,
             existing.snapshot,
         )
-        if existing_content != expected_content:
+        if existing_content != expected_content or (
+            record_id is not None and existing.id != record_id
+        ):
             raise MarketObservationIdempotencyConflict(
                 "行情采集槽已存在，但 observed_at/value/unit/snapshot 等内容不一致"
             )
@@ -339,6 +350,78 @@ class SignalRepository:
         await self._session.flush()
         return signal
 
+
+class SignalOutcomeRepository:
+    """按信号幂等保存事件时间到期后的事后市场结果。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def find(self, signal_id: UUID) -> SignalOutcomeRecord | None:
+        """读取信号已有的唯一 Outcome。"""
+        return cast(
+            SignalOutcomeRecord | None,
+            await self._session.scalar(
+                select(SignalOutcomeRecord).where(
+                    SignalOutcomeRecord.signal_id == signal_id
+                )
+            ),
+        )
+
+    async def get_or_create(
+        self,
+        *,
+        signal_id: UUID,
+        evaluated_at: datetime,
+        evaluation_window_end: datetime,
+        direction: str,
+        realized_return_pct: Decimal,
+        max_abs_move_pct: Decimal,
+        snapshot: Mapping[str, JsonValue],
+    ) -> SignalOutcomeRecord:
+        """写入唯一结果；重试必须与原有时间、Decimal 结果和快照一致。"""
+        _require_utc(evaluated_at, "evaluated_at")
+        _require_utc(evaluation_window_end, "evaluation_window_end")
+        if evaluated_at < evaluation_window_end:
+            raise ValueError("evaluated_at 不能早于 evaluation_window_end")
+        if direction not in {"UP", "DOWN", "FLAT"}:
+            raise ValueError("direction 必须是 UP、DOWN 或 FLAT")
+        if not realized_return_pct.is_finite() or not max_abs_move_pct.is_finite():
+            raise ValueError("Outcome 百分比必须是有限 Decimal")
+        if max_abs_move_pct < 0:
+            raise ValueError("max_abs_move_pct 不能为负数")
+        requested_snapshot = dict(snapshot)
+        statement = (
+            insert(SignalOutcomeRecord)
+            .values(
+                signal_id=signal_id,
+                evaluated_at=evaluated_at,
+                evaluation_window_end=evaluation_window_end,
+                direction=direction,
+                realized_return_pct=float(realized_return_pct),
+                max_abs_move_pct=float(max_abs_move_pct),
+                snapshot=requested_snapshot,
+            )
+            .on_conflict_do_nothing()
+            .returning(SignalOutcomeRecord)
+        )
+        inserted = (await self._session.scalars(statement)).one_or_none()
+        if inserted is not None:
+            return inserted
+        existing = await self.find(signal_id)
+        if existing is None:  # pragma: no cover - 仅在数据库约束被外部破坏时发生
+            raise RuntimeError("Outcome 幂等冲突后未找到原记录")
+        matches = (
+            existing.evaluated_at == evaluated_at
+            and existing.evaluation_window_end == evaluation_window_end
+            and existing.direction == direction
+            and Decimal(str(existing.realized_return_pct)) == realized_return_pct
+            and Decimal(str(existing.max_abs_move_pct)) == max_abs_move_pct
+            and existing.snapshot == requested_snapshot
+        )
+        if not matches:
+            raise SignalOutcomeIdempotencyConflict("同一信号的 Outcome 重试语义不一致")
+        return existing
 
 class InvestigationAttemptRepository:
     """以行锁、租约和单向 phase 管理可恢复调查 Saga。"""
