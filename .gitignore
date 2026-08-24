@@ -4,12 +4,17 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.tmp/
 .coverage
 htmlcov/
 .env
+.compose.env
 data/*
 !data/demo/
 data/demo/*
 !data/demo/btc_short_crowding.json
+!data/semantica/
+data/semantica/*
+!data/semantica/.gitkeep
 /web/node_modules/
 /web/dist/

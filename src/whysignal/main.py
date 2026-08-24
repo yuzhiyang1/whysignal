@@ -1,8 +1,11 @@
 """WhySignal FastAPI 应用工厂与资源生命周期。"""
 
+import argparse
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+import sys
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -22,6 +25,8 @@ from whysignal.market.okx_client import OkxPublicMarketClient
 from whysignal.notifications.feishu_webhook import FeishuWebhookClient
 from whysignal.notifications.service import NotificationService
 from whysignal.persistence.session import create_session_factory
+from whysignal.replay.models import ReplayDataset, ReplayReport, ReplayRequest
+from whysignal.replay.service import run_replay
 from whysignal.rules.models import ShortCrowdingConfig
 from whysignal.signals.service import SignalInvestigationService
 from whysignal.worker.jobs import ObservationJob, TransactionalMarketObservationWriter
@@ -164,4 +169,47 @@ def _default_rule_config() -> ShortCrowdingConfig:
     )
 
 
+async def replay_demo(
+    settings: Settings,
+    dataset_path: Path = Path("data/demo/btc_short_crowding.json"),
+) -> ReplayReport:
+    """把仓库内合成数据回放到配置指定的 PostgreSQL 与 Semantica。"""
+    dataset = ReplayDataset.model_validate_json(dataset_path.read_text(encoding="utf-8"))
+    semantica_root = Path(settings.semantica_path)
+    return await run_replay(
+        ReplayRequest(
+            dataset_path=dataset_path,
+            database_url=settings.database_url,
+            candidate_as_of=dataset.candidate_as_of,
+            evaluation_as_of=dataset.candidate_as_of
+            + timedelta(minutes=dataset.evaluation_window_minutes),
+            semantica_provenance_path=semantica_root / "provenance.db",
+            semantica_state_path=semantica_root / "agent_state",
+        )
+    )
+
+
+def cli(argv: Sequence[str] | None = None) -> int:
+    """提供可复现且唯一的演示数据导入入口。"""
+    parser = argparse.ArgumentParser(prog="python -m whysignal.main")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser(
+        "replay-demo",
+        help="导入匿名合成数据并执行 Fake Provider 调查与事后回放",
+    )
+    arguments = parser.parse_args(argv)
+    if arguments.command == "replay-demo":
+        # Semantica 会输出索引进度；转到 stderr，保证 stdout 始终是单个 JSON 报告。
+        with redirect_stdout(sys.stderr):
+            report = asyncio.run(replay_demo(Settings()))  # type: ignore[call-arg]
+        # Settings 的 CURSOR_SECRET 来自运行环境，报告只包含无秘密的稳定业务字段。
+        print(report.model_dump_json())
+        return 0
+    parser.error("未知命令")
+
+
 app = create_app()
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
