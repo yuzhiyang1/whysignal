@@ -173,7 +173,7 @@ async def test_upgrade_from_0001_backfills_history_and_preserves_market_semantic
         ).key
     )
     assert legacy_gap.snapshot["migration_compatibility"] == {
-        "market_observation_idempotency": "legacy_missing_category_and_endpoint"
+        "market_observation_idempotency": "legacy_missing_category"
     }
     assert same_gap.id == gap_id
     assert different_gap.id != gap_id

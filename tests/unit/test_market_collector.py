@@ -104,7 +104,11 @@ async def test_collect_missing_metric_fails_closed_and_records_gap() -> None:
             "kind": "COLLECTION_GAP",
             "numeric_value": None,
             "unit": None,
-            "snapshot": {"category": "MISSING_FIELDS", "missing_fields": ["funding_rate"]},
+            "snapshot": {
+                "category": "MISSING_FIELDS",
+                "missing_fields": ["funding_rate"],
+                "endpoint": "NOT_APPLICABLE",
+            },
         }
     ]
 

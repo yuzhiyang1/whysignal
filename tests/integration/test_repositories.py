@@ -11,6 +11,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from whysignal.market.collector import MarketCollectionFailed, MarketCollector
+from whysignal.market.models import MarketSnapshot
 from whysignal.persistence.models import (
     MarketObservationRecord,
     NotificationAttemptRecord,
@@ -218,14 +220,136 @@ async def test_market_observation_repository_keeps_distinct_gap_categories_and_e
             },
         )
         await session.commit()
-        row_count = await session.scalar(
-            select(func.count()).select_from(MarketObservationRecord)
-        )
+        row_count = await session.scalar(select(func.count()).select_from(MarketObservationRecord))
 
     assert missing_ticker.id != malformed_ticker.id
     assert missing_ticker.id != missing_funding.id
     assert duplicate_missing_ticker.id == missing_ticker.id
     assert row_count == 3
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "collector_kwargs", "expected_category"),
+    [
+        (
+            MarketSnapshot(
+                instrument="BTC-USDT-SWAP",
+                price=Decimal("100"),
+                volume_24h=Decimal("200"),
+                open_interest=Decimal("300"),
+                funding_rate=Decimal("0.0001"),
+                price_observed_at=datetime(2026, 8, 24, 2, 9, tzinfo=UTC),
+                open_interest_observed_at=datetime(2026, 8, 24, 2, 9, tzinfo=UTC),
+                funding_observed_at=datetime(2026, 8, 24, 2, 9, tzinfo=UTC),
+            ),
+            {"max_staleness_seconds": 30},
+            "STALE_DATA",
+        ),
+        (
+            MarketSnapshot(
+                instrument="BTC-USDT-SWAP",
+                price=Decimal("100"),
+                volume_24h=Decimal("200"),
+                open_interest=Decimal("300"),
+                funding_rate=None,
+                price_observed_at=datetime(2026, 8, 24, 2, 10, tzinfo=UTC),
+                open_interest_observed_at=datetime(2026, 8, 24, 2, 10, tzinfo=UTC),
+                funding_observed_at=datetime(2026, 8, 24, 2, 10, tzinfo=UTC),
+            ),
+            {},
+            "MISSING_FIELDS",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_collector_persists_endpoint_not_applicable_gap_without_masking_failure(
+    session_factory: async_sessionmaker[AsyncSession],
+    snapshot: MarketSnapshot,
+    collector_kwargs: dict[str, float],
+    expected_category: str,
+) -> None:
+    """无端点的本地完整性失败必须写 gap，且对调用方保持原分类异常。"""
+    cycle_started_at = datetime(2026, 8, 24, 2, 10, tzinfo=UTC)
+    async with session_factory() as session:
+        collector = MarketCollector(
+            StaticMarketDataPort(snapshot),
+            MarketObservationRepository(session),
+            clock=lambda: cycle_started_at,
+            **collector_kwargs,
+        )
+        with pytest.raises(MarketCollectionFailed) as raised:
+            await collector.collect(cycle_started_at)
+        await session.commit()
+        gaps = list(
+            await session.scalars(
+                select(MarketObservationRecord).where(
+                    MarketObservationRecord.kind == "COLLECTION_GAP"
+                )
+            )
+        )
+
+    assert raised.value.category == expected_category
+    assert len(gaps) == 1
+    assert gaps[0].snapshot["category"] == expected_category
+    assert gaps[0].snapshot["endpoint"] == "NOT_APPLICABLE"
+
+
+@pytest.mark.asyncio
+async def test_repository_normalizes_missing_gap_endpoint_without_merging_categories(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """无 endpoint 的本地 gap 使用不适用语义；重试去重且不同 category 分流。"""
+    observed_at = datetime(2026, 8, 24, 2, 11, tzinfo=UTC)
+    async with session_factory() as session:
+        repository = MarketObservationRepository(session)
+        first = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "STALE_DATA", "age_seconds": 61.0},
+        )
+        retry = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "STALE_DATA", "age_seconds": 62.0},
+        )
+        different_category = await repository.get_or_create(
+            source="OKX",
+            instrument="BTC-USDT-SWAP",
+            observed_at=observed_at,
+            kind="COLLECTION_GAP",
+            snapshot={"category": "MISSING_FIELDS", "missing_fields": ["funding_rate"]},
+        )
+        with pytest.raises(ValueError, match="category"):
+            await repository.get_or_create(
+                source="OKX",
+                instrument="BTC-USDT-SWAP",
+                observed_at=observed_at,
+                kind="COLLECTION_GAP",
+                snapshot={"endpoint": "NOT_APPLICABLE"},
+            )
+        await session.commit()
+
+    assert first.id == retry.id
+    assert first.snapshot["endpoint"] == "NOT_APPLICABLE"
+    assert different_category.id != first.id
+    assert different_category.snapshot["endpoint"] == "NOT_APPLICABLE"
+
+
+class StaticMarketDataPort:
+    """为 collector 与真实仓储组合测试提供固定快照。"""
+
+    def __init__(self, snapshot: MarketSnapshot) -> None:
+        self._snapshot = snapshot
+
+    async def fetch_snapshot(self, instrument: str, as_of: datetime) -> MarketSnapshot:
+        """断言唯一标的和 UTC 周期后返回固定本地失败快照。"""
+        assert instrument == "BTC-USDT-SWAP"
+        assert as_of.tzinfo is UTC
+        return self._snapshot
 
 
 @pytest.mark.asyncio
@@ -317,14 +441,14 @@ async def test_notification_repository_allows_failures_but_deduplicates_success(
         )
         await session.commit()
         failed_count = await session.scalar(
-            select(func.count()).select_from(NotificationAttemptRecord).where(
-                NotificationAttemptRecord.status == "FAILED"
-            )
+            select(func.count())
+            .select_from(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.status == "FAILED")
         )
         success_count = await session.scalar(
-            select(func.count()).select_from(NotificationAttemptRecord).where(
-                NotificationAttemptRecord.status == "SUCCEEDED"
-            )
+            select(func.count())
+            .select_from(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.status == "SUCCEEDED")
         )
 
     assert first_failure.id != second_failure.id
@@ -352,9 +476,7 @@ async def test_concurrent_signal_creation_returns_one_database_record(
     )
 
     async with session_factory() as query_session:
-        row_count = await query_session.scalar(
-            select(func.count()).select_from(SignalRecord)
-        )
+        row_count = await query_session.scalar(select(func.count()).select_from(SignalRecord))
 
     assert first_id == second_id
     assert row_count == 1
@@ -391,9 +513,9 @@ async def test_concurrent_success_notification_returns_one_database_record(
 
     async with session_factory() as query_session:
         row_count = await query_session.scalar(
-            select(func.count()).select_from(NotificationAttemptRecord).where(
-                NotificationAttemptRecord.status == "SUCCEEDED"
-            )
+            select(func.count())
+            .select_from(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.status == "SUCCEEDED")
         )
 
     assert first_id == second_id
@@ -483,14 +605,14 @@ async def test_partial_unique_index_rejects_distinct_success_keys_only(
 
     async with session_factory() as query_session:
         failed_count = await query_session.scalar(
-            select(func.count()).select_from(NotificationAttemptRecord).where(
-                NotificationAttemptRecord.status == "FAILED"
-            )
+            select(func.count())
+            .select_from(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.status == "FAILED")
         )
         success_count = await query_session.scalar(
-            select(func.count()).select_from(NotificationAttemptRecord).where(
-                NotificationAttemptRecord.status == "SUCCEEDED"
-            )
+            select(func.count())
+            .select_from(NotificationAttemptRecord)
+            .where(NotificationAttemptRecord.status == "SUCCEEDED")
         )
 
     assert failed_count == 2

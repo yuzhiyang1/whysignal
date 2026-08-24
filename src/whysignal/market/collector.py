@@ -11,6 +11,7 @@ from whysignal.market.models import (
     MarketSnapshot,
 )
 from whysignal.market.ports import MarketDataPort, MarketObservationWriter
+from whysignal.persistence.market_observation_keys import GAP_ENDPOINT_NOT_APPLICABLE
 
 
 class MarketCollectionFailed(RuntimeError):
@@ -105,6 +106,9 @@ class MarketCollector:
     ) -> None:
         """复用既有 market_observations 保存缺口，不吞掉导致规则误触发的异常。"""
         snapshot: dict[str, JsonValue] = {"category": category, **details}
+        endpoint = snapshot.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            snapshot["endpoint"] = GAP_ENDPOINT_NOT_APPLICABLE
         await self._observation_writer.get_or_create(
             source="OKX",
             instrument=SUPPORTED_INSTRUMENT,

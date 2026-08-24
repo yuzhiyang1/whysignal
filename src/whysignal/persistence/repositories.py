@@ -11,7 +11,10 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from whysignal.evidence.models import JsonValue
-from whysignal.persistence.market_observation_keys import build_market_observation_key
+from whysignal.persistence.market_observation_keys import (
+    GAP_ENDPOINT_NOT_APPLICABLE,
+    build_market_observation_key,
+)
 from whysignal.persistence.models import (
     MarketObservationRecord,
     NotificationAttemptRecord,
@@ -46,6 +49,10 @@ class MarketObservationRepository:
         _require_supported_instrument(instrument)
         _require_utc(observed_at, "observed_at")
         requested_snapshot = dict(snapshot or {})
+        if kind == "COLLECTION_GAP":
+            endpoint = requested_snapshot.get("endpoint")
+            if not isinstance(endpoint, str) or not endpoint.strip():
+                requested_snapshot["endpoint"] = GAP_ENDPOINT_NOT_APPLICABLE
         key_details = build_market_observation_key(
             source=source,
             instrument=instrument,

@@ -6,7 +6,7 @@ from datetime import datetime
 from hashlib import sha256
 
 _LEGACY_MISSING_CATEGORY = "__legacy_missing_category__"
-_LEGACY_MISSING_ENDPOINT = "__legacy_missing_endpoint__"
+GAP_ENDPOINT_NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +25,7 @@ def build_market_observation_key(
     kind: str,
     snapshot: Mapping[str, object],
 ) -> MarketObservationKeyDetails:
-    """生成稳定 SHA-256 键；历史 gap 缺字段使用明确的固定兼容占位符。"""
+    """生成稳定 SHA-256 键；category 必填，缺 endpoint 使用稳定不适用占位符。"""
     parts = [source, instrument, observed_at.isoformat(), kind]
     missing_gap_fields: list[str] = []
     if kind == "COLLECTION_GAP":
@@ -35,8 +35,7 @@ def build_market_observation_key(
             category = _LEGACY_MISSING_CATEGORY
             missing_gap_fields.append("category")
         if not isinstance(endpoint, str) or not endpoint.strip():
-            endpoint = _LEGACY_MISSING_ENDPOINT
-            missing_gap_fields.append("endpoint")
+            endpoint = GAP_ENDPOINT_NOT_APPLICABLE
         parts.extend((category, endpoint))
     return MarketObservationKeyDetails(
         key=sha256("|".join(parts).encode("utf-8")).hexdigest(),
