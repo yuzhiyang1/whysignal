@@ -2606,6 +2606,15 @@ wheels = [
 ]
 
 [[package]]
+name = "types-regex"
+version = "2026.7.19.20260720"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/bc/825471e08455b037c40d2c80fe9f93a574fcfef0b2e6c6fc2e248ada4adb/types_regex-2026.7.19.20260720.tar.gz", hash = "sha256:49ab8261bd46fa215245b9cb0d2fed1c1056fbdc763303714f6132208909afcf", size = 13473, upload-time = "2026-07-20T05:27:00.203Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b0/1a/9bbd3eace00c2562556570d2464afe843ef5f8118df17aee5f36fed5948f/types_regex-2026.7.19.20260720-py3-none-any.whl", hash = "sha256:70e76f05d8ef60f00227e50351f1cb81552d1cdf3fdf77350f7063c911ee26da", size = 11147, upload-time = "2026-07-20T05:26:59.245Z" },
+]
+
+[[package]]
 name = "typing-extensions"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2817,6 +2826,7 @@ dependencies = [
     { name = "httpx" },
     { name = "openai" },
     { name = "pydantic-settings" },
+    { name = "regex" },
     { name = "semantica" },
     { name = "sqlalchemy" },
     { name = "uvicorn", extra = ["standard"] },
@@ -2830,6 +2840,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "respx" },
     { name = "ruff" },
+    { name = "types-regex" },
 ]
 
 [package.metadata]
@@ -2841,6 +2852,7 @@ requires-dist = [
     { name = "httpx" },
     { name = "openai" },
     { name = "pydantic-settings" },
+    { name = "regex", specifier = ">=2026.7.19" },
     { name = "semantica", specifier = "==0.6.5" },
     { name = "sqlalchemy" },
     { name = "uvicorn", extras = ["standard"] },
@@ -2854,6 +2866,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "respx" },
     { name = "ruff" },
+    { name = "types-regex", specifier = ">=2026.7.19.20260720" },
 ]
 
 [[package]]

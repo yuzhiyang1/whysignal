@@ -36,6 +36,7 @@ from whysignal.signals.models import (
     SignalCandidate,
     SuccessfulNotification,
 )
+from whysignal.signals.service import SignalInvestigationService
 
 
 @pytest_asyncio.fixture
@@ -141,6 +142,12 @@ async def test_investigation_fencing_rejects_old_epoch_updates_and_release(
         assert new_lease is not None and new_lease.epoch > old_lease.epoch
 
         with pytest.raises(LeaseLost):
+            await repository.renew_fenced(
+                old_lease,
+                expected_phase=InvestigationPhase.PREPARED,
+                lease_expires_at=now + timedelta(seconds=60),
+            )
+        with pytest.raises(LeaseLost):
             await repository.advance_fenced(
                 old_lease,
                 expected_phase=InvestigationPhase.PREPARED,
@@ -157,6 +164,74 @@ async def test_investigation_fencing_rejects_old_epoch_updates_and_release(
     assert current.phase == InvestigationPhase.PREPARED
     assert current.lease_owner == takeover_owner
     assert current.lease_epoch == new_lease.epoch
+
+
+@pytest.mark.parametrize(
+    "expected_phase",
+    [
+        InvestigationPhase.PREPARED,
+        InvestigationPhase.EVIDENCE_READY,
+        InvestigationPhase.MODEL_COMPLETED,
+    ],
+)
+@pytest.mark.asyncio
+async def test_real_pg_preflight_rejects_stale_lease_before_external_call(
+    session_factory: async_sessionmaker[AsyncSession],
+    expected_phase: InvestigationPhase,
+) -> None:
+    """真实 PG fencing 失败时，共用 wrapper 不能调用任一外部端口。"""
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        signal = await SignalRepository(session).get_or_create(
+            _candidate_at(datetime(2026, 8, 24, 0, 35, tzinfo=UTC))
+        )
+        repository = InvestigationAttemptRepository(session)
+        attempt = await repository.get_or_create(
+            signal_id=signal.id,
+            attempt_key=signal.idempotency_key,
+            request_snapshot={"candidate_key": signal.idempotency_key},
+            evidence_plan={"version": 1, "entries": []},
+            lease_owner="stale-worker",
+            lease_expires_at=now - timedelta(seconds=1),
+        )
+        await session.commit()
+        stale_lease = AttemptLease(
+            attempt_id=attempt.id,
+            signal_id=signal.id,
+            owner="stale-worker",
+            epoch=attempt.lease_epoch,
+        )
+
+    async with session_factory() as session:
+        claimed = await InvestigationAttemptRepository(session).claim(
+            signal_id=signal.id,
+            owner="new-worker",
+            now=now,
+            lease_expires_at=now + timedelta(seconds=30),
+        )
+        assert claimed is not None
+        await session.commit()
+
+    service = object.__new__(SignalInvestigationService)
+    service._session_factory = session_factory  # noqa: SLF001 - 真实 wrapper 集成边界
+    service._lease_seconds = 1  # noqa: SLF001
+    service._heartbeat_enabled = True  # noqa: SLF001
+    calls = 0
+
+    async def external_operation() -> None:
+        """记录 stale lease 是否触发外部端口。"""
+        nonlocal calls
+        calls += 1
+
+    with pytest.raises(LeaseLost):
+        await service._run_external(  # noqa: SLF001 - 验证共用外部边界
+            stale_lease,
+            expected_phase,
+            external_operation,
+            timeout_seconds=1,
+        )
+
+    assert calls == 0
 
 
 @pytest.mark.asyncio

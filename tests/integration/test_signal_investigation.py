@@ -453,6 +453,54 @@ async def test_context_timeout_is_pending_at_prepared_phase(
 
 
 @pytest.mark.parametrize(
+    "invalid_mode", ["invalid_item", "duplicate_ref", "blank_fact"]
+)
+@pytest.mark.asyncio
+async def test_invalid_context_plan_is_pending_and_recovers_after_source_correction(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    invalid_mode: str,
+) -> None:
+    """Context 计划或模型请求校验失败必须释放 PREPARED lease，修正后可恢复。"""
+    snapshots, features, config, rule_result, as_of = _matched_rule_inputs()
+    await _persist_snapshots(session_factory, snapshots)
+    context = RecoveringInvalidContext(invalid_mode, as_of)
+    service = SignalInvestigationService(
+        session_factory,
+        SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state"),
+        FakeInvestigationProvider(),
+        context_source=context,
+    )
+
+    pending = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    async with session_factory() as session:
+        attempt = await session.scalar(select(InvestigationAttemptRecord))
+        signal = await session.scalar(select(SignalRecord))
+    assert pending.pending is True
+    assert attempt is not None and attempt.phase == "PREPARED"
+    assert attempt.last_error_type == "ContextPreparationError"
+    assert attempt.lease_owner is None and attempt.lease_expires_at is None
+    assert attempt.context_snapshot is None
+    assert signal is not None and signal.status == SignalStatus.INVESTIGATING
+
+    recovered = await service.investigate(
+        features=features,
+        rule_result=rule_result,
+        rule_config=config,
+        as_of=as_of,
+    )
+
+    assert recovered.status == SignalStatus.NOTIFIED
+    assert context.calls == 2
+
+
+@pytest.mark.parametrize(
     ("failure_phase", "expected_phase", "expected_context_calls"),
     [
         ("AFTER_CONTEXT_RESPONSE", "PREPARED", 2),
@@ -1209,6 +1257,38 @@ class TakeoverContext(CountingEmptyContext):
             self.first_started.set()
             await self.release_first.wait()
         return ()
+
+
+class RecoveringInvalidContext(CountingEmptyContext):
+    """首次返回不可构建计划的 Context，第二次模拟来源已修正。"""
+
+    def __init__(self, invalid_mode: str, as_of: datetime) -> None:
+        super().__init__()
+        self._invalid_mode = invalid_mode
+        self._as_of = as_of
+
+    async def load_context(
+        self, *, candidate_key: str, instrument: str, as_of: datetime
+    ) -> tuple[ContextEvidence, ...]:
+        """生成重复实体引用或空白事实，重试时返回合法空快照。"""
+        del instrument
+        assert as_of == self._as_of
+        self.calls += 1
+        if self.calls > 1:
+            return ()
+        fact = " " if self._invalid_mode == "blank_fact" else "重复上下文事实。"
+        item = ContextEvidence(
+            external_id=f"invalid-{candidate_key}",
+            occurred_at=as_of,
+            source="recovering-context",
+            fact=fact,
+            role="COUNTER",
+        )
+        if self._invalid_mode == "invalid_item":
+            item = item.model_copy(update={"role": "INVALID"})
+        if self._invalid_mode == "duplicate_ref":
+            return (item, item)
+        return (item,)
 
 
 class StaticCounterContext:

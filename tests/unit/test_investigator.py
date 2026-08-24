@@ -206,6 +206,35 @@ def test_forbidden_scan_removes_combining_grapheme_joiner() -> None:
         validate_investigation_result(result, request)
 
 
+@pytest.mark.parametrize(
+    "obfuscated",
+    [
+        "b\u3164uy",
+        "b\u1160uy",
+        "买\u3164入",
+        "买\u1160入",
+    ],
+)
+def test_forbidden_scan_removes_unicode_default_ignorables(
+    obfuscated: str,
+) -> None:
+    """Hangul filler 等 Default_Ignorable 不能把中英文动作词拆开。"""
+    item = _package_item(obfuscated, role="SUPPORTING")
+    request = InvestigationRequest(
+        candidate_key="a" * 64,
+        as_of=datetime(2026, 8, 24, 0, 5, tzinfo=UTC),
+        evidence_package=(item,),
+    )
+    result = _result(
+        supporting_evidence=[
+            CitedClaim(claim=item.fact, evidence_refs=[item.evidence_ref])
+        ]
+    )
+
+    with pytest.raises(InvestigationValidationError, match="禁用表达"):
+        validate_investigation_result(result, request)
+
+
 def test_notify_requires_confirmed_and_supporting_cited_claims() -> None:
     """不能用空引用列表生成看似可解释的通知决定。"""
     request = _request("截至 as_of，资金费率为负。")

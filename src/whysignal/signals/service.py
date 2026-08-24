@@ -76,6 +76,10 @@ class SignalInvestigationOutcome:
     pending: bool = False
 
 
+class ContextPreparationError(RuntimeError):
+    """Context 规范化或 allowlist 计划构建失败的稳定安全错误类型。"""
+
+
 class EmptyContextSource:
     """默认不补充上下文，保持 v0.1 纯公共行情基线。"""
 
@@ -287,25 +291,36 @@ class SignalInvestigationService:
                         ),
                         timeout_seconds=self._context_timeout_seconds,
                     )
+                except LeaseLost:
+                    raise
+                except Exception as error:  # noqa: BLE001 - Context 来源故障可恢复
+                    return await self._mark_pending(lease, phase, error)
+                try:
                     contexts = tuple(
                         ContextEvidence.model_validate(item.model_dump(mode="python"))
                         for item in raw_contexts
                     )
                     if any(item.occurred_at > as_of for item in contexts):
                         raise ValueError("上下文证据不能晚于 as_of")
+                    context_plan = _build_context_plan(contexts)
+                    combined_plan = _combine_evidence_plans(
+                        attempt.evidence_plan, context_plan
+                    )
+                    request = _request_from_plan(
+                        rule_result.idempotency_key,
+                        as_of,
+                        combined_plan,
+                    )
                 except LeaseLost:
                     raise
-                except Exception as error:  # noqa: BLE001 - Context 暂态失败可恢复
-                    return await self._mark_pending(lease, phase, error)
-                context_plan = _build_context_plan(contexts)
-                combined_plan = _combine_evidence_plans(
-                    attempt.evidence_plan, context_plan
-                )
-                request = _request_from_plan(
-                    rule_result.idempotency_key,
-                    as_of,
-                    combined_plan,
-                )
+                except Exception:  # noqa: BLE001 - 不可信 Context 计划失败统一安全分类
+                    return await self._mark_pending(
+                        lease,
+                        phase,
+                        ContextPreparationError(
+                            "Context 规范化或 allowlist 计划校验失败"
+                        ),
+                    )
                 self._fault_injector("AFTER_CONTEXT_RESPONSE")
                 async with self._session_factory() as session, session.begin():
                     repository = InvestigationAttemptRepository(session)
@@ -562,6 +577,10 @@ class SignalInvestigationService:
         timeout_seconds: float,
     ) -> _ExternalResult:
         """在有界外部调用期间心跳续租；心跳丢失立即丢弃旧 worker 结果。"""
+        # preflight 必须先于 operation coroutine/task 创建：旧 epoch 即使尚未到
+        # 周期 heartbeat，也绝不能触发一次 Context/Model/Semantica 副作用。
+        await self._renew_lease(lease, phase)
+
         async def invoke() -> _ExternalResult:
             return await operation()
 

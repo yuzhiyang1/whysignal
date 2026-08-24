@@ -5,6 +5,7 @@ import json
 import unicodedata
 from collections.abc import Mapping
 
+import regex
 from pydantic import ValidationError
 
 from whysignal.agent.models import (
@@ -30,6 +31,9 @@ _FORBIDDEN_COMPACT_EXPRESSIONS = (
     "buy",
     "sell",
 )
+_DEFAULT_IGNORABLE = regex.compile(r"\p{Default_Ignorable_Code_Point}+")
+
+
 class InvestigationValidationError(ValueError):
     """模型结果违反白名单证据或安全表达约束。"""
 
@@ -131,7 +135,7 @@ def validate_model_investigation_result(
 
 def _normalize_free_text(value: str) -> str:
     """先兼容分解再过滤格式/组合/控制字符，最后统一兼容字符与空白。"""
-    decomposed = unicodedata.normalize("NFKD", value)
+    decomposed = _DEFAULT_IGNORABLE.sub("", unicodedata.normalize("NFKD", value))
     filtered = "".join(
         character
         for character in decomposed
