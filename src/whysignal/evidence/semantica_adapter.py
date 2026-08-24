@@ -83,7 +83,7 @@ class SemanticaAdapter:
             observation.observed_at,
             observation.content_hash,
         )
-        mapping = self._map_provenance(EvidenceKind.OBSERVATION, ())
+        mapping = self._map_provenance(EvidenceKind.OBSERVATION, (), ref)
         metadata = self._metadata(
             observation.external_id,
             observation.observed_at,
@@ -125,7 +125,11 @@ class SemanticaAdapter:
             feature.calculated_at,
             feature.content_hash,
         )
-        mapping = self._map_provenance(EvidenceKind.DERIVED_FEATURE, source_refs)
+        mapping = self._map_provenance(
+            EvidenceKind.DERIVED_FEATURE,
+            source_refs,
+            ref,
+        )
         metadata = self._metadata(
             feature.external_id,
             feature.calculated_at,
@@ -177,7 +181,11 @@ class SemanticaAdapter:
             decision.decided_at,
             decision.content_hash,
         )
-        mapping = self._map_provenance(EvidenceKind.AGENT_DECISION, used_refs)
+        mapping = self._map_provenance(
+            EvidenceKind.AGENT_DECISION,
+            used_refs,
+            ref,
+        )
         metadata = self._metadata(
             decision.external_id,
             decision.decided_at,
@@ -187,6 +195,7 @@ class SemanticaAdapter:
         )
         metadata.update(
             {
+                "category": "market-signal-investigation",
                 "outcome": decision.outcome,
                 "reasoning": decision.reasoning,
                 "confidence": decision.confidence,
@@ -419,6 +428,7 @@ class SemanticaAdapter:
     def _map_provenance(
         kind: EvidenceKind,
         source_refs: Sequence[EvidenceRef],
+        target_ref: EvidenceRef,
     ) -> _ProvenanceMapping:
         """集中映射 wasDerivedFrom、used、wasGeneratedBy、wasAttributedTo。"""
         source_ids = tuple(ref.entity_id for ref in source_refs)
@@ -436,7 +446,7 @@ class SemanticaAdapter:
             )
         if kind is EvidenceKind.AGENT_DECISION:
             return _ProvenanceMapping(
-                activity_id="whysignal:activity:agent-investigation",
+                activity_id=_decision_activity_id(target_ref.entity_id),
                 agent_id="whysignal:agent:market-investigator",
                 parent_entity_id=source_ids[0],
                 used_entities=source_ids,
@@ -807,11 +817,20 @@ class SemanticaAdapter:
         if not isinstance(root_metadata, dict):
             failures.append("provenance_decision_metadata_invalid")
             return failures
+        business_metadata = root_metadata.get("payload")
+        if not isinstance(business_metadata, dict):
+            failures.append("provenance_decision_metadata_invalid")
+            return failures
         expected_used = tuple(
             str(item) for item in ((root_entry or {}).get("used_entities") or [])
         )
         node_metadata = (node or {}).get("metadata") or {}
         context_checks = (
+            (
+                "category",
+                root_metadata.get("category"),
+                "context_graph_category_mismatch",
+            ),
             (
                 "content_hash",
                 root_metadata.get("content_hash"),
@@ -838,12 +857,34 @@ class SemanticaAdapter:
                 root_metadata.get("occurred_at"),
                 "context_graph_timestamp_mismatch",
             ),
+            (
+                "decision_maker",
+                (root_entry or {}).get("agent_id"),
+                "context_graph_decision_maker_mismatch",
+            ),
         )
         for field, expected, failure in context_checks:
             if node_metadata.get(field) != expected:
                 failures.append(failure)
         if tuple(node_metadata.get("used_refs") or ()) != expected_used:
             failures.append("context_graph_used_refs_mismatch")
+        stable_internal_keys = {
+            field for field, _, _ in context_checks
+        } | {
+            "content",
+            "node2vec_embedding",
+            "reasoning_embedding",
+            "used_refs",
+        }
+        actual_business_metadata = {
+            key: value
+            for key, value in node_metadata.items()
+            if key not in stable_internal_keys
+        }
+        if actual_business_metadata != business_metadata:
+            failures.append("context_graph_business_metadata_mismatch")
+        if (node or {}).get("content") != root_metadata.get("external_id"):
+            failures.append("context_graph_scenario_mismatch")
         if vector_metadata.get("kind") != EvidenceKind.AGENT_DECISION.value:
             failures.append("faiss_kind_mismatch")
         if vector_metadata.get("content_hash") != root_metadata.get("content_hash"):
@@ -930,6 +971,12 @@ def _ref_payload(ref: EvidenceRef) -> dict[str, str]:
         "occurred_at": ref.occurred_at.isoformat(),
         "content_hash": ref.content_hash,
     }
+
+
+def _decision_activity_id(decision_entity_id: str) -> str:
+    """把确定性 Decision ID 映射为互不混用的确定性 Activity ID。"""
+    digest = decision_entity_id.rsplit(":", maxsplit=1)[-1]
+    return f"whysignal:activity:agent-investigation:{digest}"
 
 
 def _decision_vector(content_hash: str) -> list[float]:

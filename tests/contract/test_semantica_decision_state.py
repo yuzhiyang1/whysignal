@@ -50,14 +50,15 @@ def test_decision_relations_use_activity_as_prov_o_used_subject(tmp_path: Path) 
 
     decision_ref = adapter.record_decision(_decision(), [price_ref, funding_ref])
     lineage = adapter.get_lineage(decision_ref)
+    activity_id = _decision_activity_id(decision_ref.entity_id)
 
     assert {
         (relation.subject_id, relation.object_id)
         for relation in lineage.relations
         if relation.relation_type is EvidenceRelationType.USED
     } == {
-        ("whysignal:activity:agent-investigation", price_ref.entity_id),
-        ("whysignal:activity:agent-investigation", funding_ref.entity_id),
+        (activity_id, price_ref.entity_id),
+        (activity_id, funding_ref.entity_id),
     }
     assert {
         (relation.subject_id, relation.object_id)
@@ -67,11 +68,53 @@ def test_decision_relations_use_activity_as_prov_o_used_subject(tmp_path: Path) 
     } == {(decision_ref.entity_id, price_ref.entity_id)}
     assert (
         decision_ref.entity_id,
-        "whysignal:activity:agent-investigation",
+        activity_id,
     ) in {
         (relation.subject_id, relation.object_id)
         for relation in lineage.relations
         if relation.relation_type is EvidenceRelationType.WAS_GENERATED_BY
+    }
+
+
+def test_each_decision_activity_is_deterministic_and_isolates_used_refs(
+    tmp_path: Path,
+) -> None:
+    adapter = SemanticaAdapter(tmp_path / "provenance.db", tmp_path / "agent_state")
+    price_ref = adapter.record_observation(_observation("price", "64000.0"))
+    funding_ref = adapter.record_observation(_observation("funding", "-0.0001"))
+    first_decision_ref = adapter.record_decision(_decision(), [price_ref])
+    dependent_decision = replace(
+        _decision(),
+        external_id="decision:dependent:2026-08-24T00:06:00Z",
+        decided_at=datetime(2026, 8, 24, 0, 6, tzinfo=UTC),
+        content_hash=sha256(b"dependent-decision").hexdigest(),
+    )
+    dependent_decision_ref = adapter.record_decision(
+        dependent_decision,
+        [first_decision_ref, funding_ref],
+    )
+
+    first_lineage = adapter.get_lineage(first_decision_ref)
+    dependent_lineage = adapter.get_lineage(dependent_decision_ref)
+    first_activity = _decision_activity_id(first_decision_ref.entity_id)
+    dependent_activity = _decision_activity_id(dependent_decision_ref.entity_id)
+
+    assert first_activity != dependent_activity
+    assert first_lineage.related_ids(EvidenceRelationType.USED) == (
+        price_ref.entity_id,
+    )
+    assert dependent_lineage.related_ids(EvidenceRelationType.USED) == (
+        first_decision_ref.entity_id,
+        funding_ref.entity_id,
+    )
+    assert {
+        (relation.subject_id, relation.object_id)
+        for relation in dependent_lineage.relations
+        if relation.relation_type is EvidenceRelationType.USED
+    } == {
+        (first_activity, price_ref.entity_id),
+        (dependent_activity, first_decision_ref.entity_id),
+        (dependent_activity, funding_ref.entity_id),
     }
 
 
@@ -114,6 +157,17 @@ def test_decision_metadata_cannot_override_reserved_state(tmp_path: Path) -> Non
         ("confidence", 0.99, "context_graph_confidence_mismatch"),
         ("timestamp", "2026-08-25T00:00:00+00:00", "context_graph_timestamp_mismatch"),
         ("used_refs", [], "context_graph_used_refs_mismatch"),
+        ("category", "tampered-category", "context_graph_category_mismatch"),
+        (
+            "decision_maker",
+            "whysignal:agent:tampered",
+            "context_graph_decision_maker_mismatch",
+        ),
+        (
+            "rule_version",
+            "tampered.v2",
+            "context_graph_business_metadata_mismatch",
+        ),
     ],
 )
 def test_restart_detects_tampered_context_graph_decision_fields(
@@ -263,3 +317,8 @@ def _tamper_context_graph_field(
         json.dumps(graph, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+
+def _decision_activity_id(decision_entity_id: str) -> str:
+    digest = decision_entity_id.rsplit(":", maxsplit=1)[-1]
+    return f"whysignal:activity:agent-investigation:{digest}"

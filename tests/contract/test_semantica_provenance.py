@@ -155,8 +155,18 @@ def test_real_semantica_jsonld_relations_match_raw_lineage(tmp_path: Path) -> No
         _decision(),
         [feature_ref, observation_ref],
     )
+    dependent_decision = replace(
+        _decision(),
+        external_id="decision:follow-up:BTC-USDT-SWAP:2026-08-24T00:07:00Z",
+        decided_at=datetime(2026, 8, 24, 0, 7, tzinfo=UTC),
+        content_hash=sha256(b"follow-up-decision").hexdigest(),
+    )
+    dependent_decision_ref = adapter.record_decision(
+        dependent_decision,
+        [decision_ref],
+    )
     output = adapter.export_bundle(
-        decision_ref,
+        dependent_decision_ref,
         tmp_path / "decision-evidence.json",
         ExportFormat.JSON,
     )
@@ -166,44 +176,51 @@ def test_real_semantica_jsonld_relations_match_raw_lineage(tmp_path: Path) -> No
 
     prov = Namespace("http://www.w3.org/ns/prov#")
     entity = _semantica_uri(decision_ref.entity_id)
+    dependent_entity = _semantica_uri(dependent_decision_ref.entity_id)
     feature = _semantica_uri(feature_ref.entity_id)
     observation = _semantica_uri(observation_ref.entity_id)
-    activity = _semantica_uri("whysignal:activity:agent-investigation")
+    activity_id = _decision_activity_id(decision_ref.entity_id)
+    dependent_activity_id = _decision_activity_id(dependent_decision_ref.entity_id)
+    activity = _semantica_uri(activity_id)
+    dependent_activity = _semantica_uri(dependent_activity_id)
     agent = _semantica_uri("whysignal:agent:market-investigator")
 
     assert set(raw_graph.objects(feature, prov.wasDerivedFrom)) == {observation}
     assert set(raw_graph.objects(activity, prov.used)) == {feature, observation}
+    assert set(raw_graph.objects(dependent_activity, prov.used)) == {entity}
     assert set(raw_graph.objects(entity, prov.wasGeneratedBy)) == {activity}
+    assert set(raw_graph.objects(dependent_entity, prov.wasGeneratedBy)) == {
+        dependent_activity
+    }
     assert set(raw_graph.objects(entity, prov.wasAttributedTo)) == {agent}
+    assert set(raw_graph.objects(dependent_entity, prov.wasAttributedTo)) == {agent}
     assert set(raw_graph.objects(entity, prov.used)) == set()
     # 0.6.5 会把额外 used entity 同时导出为派生；兼容输出只保留显式 parent。
     assert set(normalized_graph.objects(entity, prov.wasDerivedFrom)) == {feature}
     assert set(normalized_graph.objects(activity, prov.used)) == {feature, observation}
+    assert set(normalized_graph.objects(dependent_activity, prov.used)) == {entity}
     assert set(normalized_graph.objects(entity, prov.wasGeneratedBy)) == {activity}
     assert set(normalized_graph.objects(entity, prov.wasAttributedTo)) == {agent}
 
     raw_lineage = ProvenanceManager(storage_path=str(provenance_path)).get_lineage(
-        decision_ref.entity_id
+        dependent_decision_ref.entity_id
     )
     root_entry = next(
         item
         for item in raw_lineage["lineage_chain"]
-        if item["entity_id"] == decision_ref.entity_id
+        if item["entity_id"] == dependent_decision_ref.entity_id
     )
-    domain_lineage = adapter.get_lineage(decision_ref)
+    domain_lineage = adapter.get_lineage(dependent_decision_ref)
     domain_used = {
         relation.object_id
         for relation in domain_lineage.relations
         if relation.relation_type is EvidenceRelationType.USED
-        and relation.subject_id == "whysignal:activity:agent-investigation"
+        and relation.subject_id == dependent_activity_id
     }
 
-    assert root_entry["parent_entity_id"] == feature_ref.entity_id
-    assert set(root_entry["used_entities"]) == domain_used == {
-        feature_ref.entity_id,
-        observation_ref.entity_id,
-    }
-    assert root_entry["activity_id"] == "whysignal:activity:agent-investigation"
+    assert root_entry["parent_entity_id"] == decision_ref.entity_id
+    assert set(root_entry["used_entities"]) == domain_used == {decision_ref.entity_id}
+    assert root_entry["activity_id"] == dependent_activity_id
     assert root_entry["agent_id"] == "whysignal:agent:market-investigator"
 
 
@@ -247,3 +264,8 @@ def _parse_jsonld(document: object) -> Graph:
 
 def _semantica_uri(identifier: str) -> URIRef:
     return URIRef(f"https://semantica.dev/ns#{identifier}")
+
+
+def _decision_activity_id(decision_entity_id: str) -> str:
+    digest = decision_entity_id.rsplit(":", maxsplit=1)[-1]
+    return f"whysignal:activity:agent-investigation:{digest}"

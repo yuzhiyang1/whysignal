@@ -39,7 +39,10 @@ Semantica 不是顶层聚合导出；上述类必须从各自子模块导入。
 领域模型在运行时只接受 `BTC-USDT-SWAP`。
 
 `EvidenceLineage` 的 `used` 关系主体是 activity，而不是 AgentDecision entity；决策
-entity 通过 `wasGeneratedBy` 指向该 activity。0.6.5 的原始 JSON-LD 会把
+entity 通过 `wasGeneratedBy` 指向该 activity。每个 Decision activity ID 都确定性地
+绑定 decision entity ID 的 SHA-256 后缀，格式为
+`whysignal:activity:agent-investigation:<decision-digest>`；因此依赖另一 Decision 的
+lineage 不会把祖先活动的 used refs 聚合到根决策。0.6.5 的原始 JSON-LD 会把
 `used_entities` 中非 `parent_entity_id` 的条目额外声明为 `wasDerivedFrom`。adapter
 保留 `semantica_raw_prov_jsonld` 作为真实上游证据，同时在
 `semantica_prov_jsonld` 中只移除这组多余的 plain/qualified derivation，保留原始
@@ -58,7 +61,9 @@ Activity `used`、`wasGeneratedBy` 和 `wasAttributedTo` 三元组。
 5. **篡改校验：PASS。** 测试用 SQLite 副本的 metadata 哈希被修改后，
    `verify_integrity()` 返回 `business_content_hash_mismatch`；ContextGraph 的 hash、
    instrument、outcome、reasoning、confidence、timestamp、used refs 任一字段在磁盘
-   被改动，重启后也会返回对应 mismatch。
+   被改动，重启后也会返回对应 mismatch。category、decision_maker、scenario 以及
+   provenance payload 中的全部业务 metadata 也纳入规范化比较；新增、删除或修改
+   业务字段都会使完整性失败。
 6. **JSON 导出：PASS。** 输出可由 `json.loads()` 读取，包含 `root_entity_id`、根限定
    lineage、完整性结果和 Semantica 生成的原始/规范化 PROV JSON-LD。测试用 RDF
    解析器逐项核对 `wasDerivedFrom`、Activity `used`、`wasGeneratedBy`、
@@ -119,5 +124,8 @@ kind、UTC 时间和 content hash；随后执行完整性校验。字段伪造�
 - **FAISS 向量不是语义嵌入。** Task 2 只以 content hash 生成可重复的 32 维持久化
   指纹，用于证明本地状态可恢复；不宣称具备语义相似度。真实语义嵌入属于后续 Agent
   调查能力，不能从本契约结果外推。
+- **ContextGraph 重载会复制 content。** 0.6.5 的 `load_from_file()` 会把节点顶层
+  `content` 再放入返回节点的 metadata。adapter 把这个副本视为上游内部字段，并把
+  顶层 content 单独与 provenance `external_id` 比较；它不会被误算为业务 metadata。
 
 以上差异均被收口到 adapter 并由契约测试锁定；没有失败项被写成“完整支持”。
