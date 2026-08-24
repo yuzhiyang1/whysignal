@@ -82,6 +82,8 @@ def _validated_snapshots(window: FeatureWindow, as_of: datetime) -> tuple[Market
     for snapshot in snapshots:
         if snapshot.instrument != window.instrument:
             raise FeatureCalculationError("INSTRUMENT_MISMATCH: 快照标的不一致")
+        if any(component_at > as_of for component_at in snapshot.timestamps()):
+            raise FeatureCalculationError("FUTURE_COMPONENT_DATA: 端点时间晚于 as_of")
         if snapshot.missing_fields():
             raise FeatureCalculationError("MISSING_DATA: 快照不完整")
         values = _required_values(snapshot)

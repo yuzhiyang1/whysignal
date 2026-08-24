@@ -65,8 +65,13 @@ class FeatureResult:
             raise ValueError("最新快照最早组件时间不能晚于最晚组件时间")
         if self.latest_observed_at != self.latest_snapshot_latest_component_at:
             raise ValueError("latest_observed_at 必须等于最新快照最晚组件时间")
-        if not 0 <= self.trailing_negative_funding_count <= self.funding_sample_count:
-            raise ValueError("trailing_negative_funding_count 超出样本范围")
+        if not (
+            0
+            <= self.trailing_negative_funding_count
+            <= self.negative_funding_count
+            <= self.funding_sample_count
+        ):
+            raise ValueError("funding 计数超出一致性范围")
 
 
 # 保留直观别名，避免规则层暴露引擎内部命名。

@@ -118,6 +118,8 @@ def _validate_feature_input(
         features.negative_funding_count > features.funding_sample_count
     ):
         raise ValueError("negative_funding_count 超出样本范围")
+    if not 0 <= features.trailing_negative_funding_count <= features.negative_funding_count:
+        raise ValueError("trailing_negative_funding_count 超出一致性范围")
     for field_name, value in (
         ("oi_change_pct", features.oi_change_pct),
         ("price_change_pct", features.price_change_pct),

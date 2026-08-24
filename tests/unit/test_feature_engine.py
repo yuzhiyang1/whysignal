@@ -174,6 +174,29 @@ def test_calculate_sorts_a_copy_without_mutating_original_snapshot_tuple() -> No
     assert window.snapshots == original
 
 
+@pytest.mark.parametrize(
+    "component_field",
+    ["price_observed_at", "open_interest_observed_at", "funding_observed_at"],
+)
+def test_calculate_rejects_future_component_in_historical_collection_slot(
+    component_field: str,
+) -> None:
+    """合法历史 slot 内任一端点晚于 as_of 时，不能以 slot 时间掩盖未来数据。"""
+    snapshots = _window().snapshots
+    future_component_snapshot = replace(
+        snapshots[3],
+        **{component_field: AS_OF + timedelta(seconds=1)},
+    )
+    window = FeatureWindow(
+        AS_OF - timedelta(minutes=30),
+        AS_OF,
+        (*snapshots[:3], future_component_snapshot, *snapshots[4:]),
+    )
+
+    with pytest.raises(FeatureCalculationError, match="FUTURE_COMPONENT_DATA"):
+        FeatureEngine().calculate(window, AS_OF)
+
+
 def _window() -> FeatureWindow:
     """构造覆盖完整三十分钟窗口的三条有效市场快照。"""
     start = AS_OF - timedelta(minutes=30)

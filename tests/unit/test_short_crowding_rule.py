@@ -173,6 +173,21 @@ def test_rule_accepts_negative_price_change_without_recasting_it_as_price_rally(
     )
 
 
+@pytest.mark.parametrize("negative_count", [0, 2])
+def test_feature_result_rejects_forged_inconsistent_trailing_funding_count(
+    negative_count: int,
+) -> None:
+    """末尾连续负样本是负样本总数的子集；伪造反向计数必须在值对象边界失败。"""
+    features = FeatureEngine().calculate(_window(), AS_OF)
+
+    with pytest.raises(ValueError, match="funding.*范围"):
+        replace(
+            features,
+            negative_funding_count=negative_count,
+            trailing_negative_funding_count=3,
+        )
+
+
 def _config() -> ShortCrowdingConfig:
     """构造 v0.1 唯一规则的未验证演示配置。"""
     return ShortCrowdingConfig(
