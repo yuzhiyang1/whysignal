@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: whysignal_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d whysignal_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      CURSOR_SECRET: ci-only-cursor-secret-with-at-least-32-bytes
+      POSTGRES_PASSWORD: postgres-ci-only
+      PYTHONUTF8: "1"
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af6772620 # v4
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        with:
+          version: "10.28.2"
+          run_install: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - run: uv sync --locked
+      - name: Migrate empty PostgreSQL database
+        run: uv run alembic upgrade head
+        env:
+          WHYSIGNAL_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres-ci-only@127.0.0.1:55432/whysignal_test
+      - run: uv run ruff check .
+      - run: uv run mypy src
+      - run: uv run pytest --cov=whysignal --cov-report=term-missing
+        env:
+          WHYSIGNAL_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres-ci-only@127.0.0.1:55432/whysignal_test
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web test -- --run
+      - run: pnpm --dir web build
+      - run: docker compose config --quiet
